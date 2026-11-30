@@ -325,7 +325,7 @@ if (thrugCloth > 0.5) {
 function makeEmblemTexture() {
   const s = 512;
   const c = document.createElement('canvas'); c.width = s; c.height = s;
-  const ctx = c.getContext('2d');
+  const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.clearRect(0, 0, s, s);
   const cx = s / 2, cy = s / 2, r = s * 0.49;
   const g = ctx.createRadialGradient(cx - r * 0.22, cy - r * 0.28, r * 0.08, cx, cy, r);

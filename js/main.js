@@ -133,7 +133,7 @@ function markReady(usedFallback) {
   setLoad(1, usedFallback ? 'Ready (using backup models)' : 'Ready');
   if (startHint) startHint.style.display = 'block';
   if (loadStatus) loadStatus.style.opacity = '0.7';
-  heroes[idx].setVisible(true); for (const v of villains) v.setVisible(true);
+  heroes[idx].setVisible(true); for (const v of villains) if (!v.parked) v.setVisible(true);
   noShadows(scene); prewarm();
 }
 function noShadows(root) { root.traverse(o => { if (o.castShadow || o.receiveShadow) o.castShadow = o.receiveShadow = false; }); }
@@ -176,16 +176,21 @@ preloadHeroModels((p, url) => {
     if (levels && h.adoptModels(levels)) h.setQuality(quality.preset);
     else { fallback = true; console.warn('Using primitive fallback for', h.key); }
   }
+  preparePlayableThrug();
   markReady(fallback);
 }).catch(err => {
   console.warn('Hero model preload failed, using primitives', err);
+  preparePlayableThrug();
   markReady(true);
 });
 
 // Hero swap: Tab/Q is keyboard debug only. D-pad no longer swaps — use the pause-menu Character option.
-// No-arg switchHero still toggles Tiger <-> Centurion so existing tests keep working. After Villain C is unlocked,
-// pass a key (or use the menu) to switch to him.
-function playableRoster() { return heroes.filter(h => (h.key !== 'villainC' || cUnlocked) && !h.disposed); }
+// No-arg switchHero still toggles Tiger <-> Centurion so existing tests keep working. Thrug is playable
+// from the start (character and ally); pass a key (or use the menu) to switch to him. While the
+// canonical Thrug is the current wave enemy, he is left out of the roster so you can't swap into him.
+function playableRoster() {
+  return heroes.filter(h => !h.disposed && h.playable !== false && (h.key !== 'villainC' || cUnlocked));
+}
 function switchHero(toKey) {
   const a = heroes[idx];
   let b = null;
@@ -255,10 +260,31 @@ function adoptThrugModel(C) {
   C.rig.root.traverse(o => { if (/cape/i.test(o.name || '')) o.visible = false; });
 }
 
+function thrugInUse() { return heroes[idx] === villainC || ally === villainC; }
+// Thrug is selectable as a character and as an ally from boot, not only after the first defeat.
+// He stays parked (and out of the enemy list) until the player picks him or the A+B wave ends.
+function preparePlayableThrug() {
+  if (villainC && !villainC.disposed) {
+    cUnlocked = true; villainC.playable = true;
+    if (!heroes.includes(villainC)) heroes.push(villainC);
+    return villainC;
+  }
+  const C = new Hero('villainC', scene, fx);
+  if (modelCache?.villainA?.skinned) adoptThrugModel(C);
+  C.isPlayer = false; C.playable = true; C.parked = true; C.ko = false; C.setVisible(false);
+  if (!villains.includes(C)) villains.push(C);
+  if (!everyone.includes(C)) everyone.push(C);
+  if (!heroes.includes(C)) heroes.push(C);
+  combat.brainOf(C);
+  villainC = C; cUnlocked = true;
+  return C;
+}
 function spawnVillainC(P) {
   if (!modelCache?.villainA?.skinned) return null;
-  // Reuse the existing Thrug (after a previous cycle) rather than loading a second copy
+  // Reuse the existing Thrug (the boot playable, or after a previous cycle) rather than loading a second copy
   if (villainC && !villainC.disposed && !villainC._waveClone) {
+    // Don't steal him if the player or the ally is already using that instance — spawn a wave clone instead.
+    if (thrugInUse()) return spawnEnemyThrugClone(P);
     const C = villainC;
     C.playable = false; C.parked = false; C.isPlayer = false; C.ko = false; C.hp = C.maxHp;
     C.action = null; C.ragdoll = null;
@@ -289,9 +315,8 @@ function beginThrugWave(P) {
   const A = villains.find(v => v.key === 'villainA');
   const B = villains.find(v => v.key === 'villainB');
   parkOut(A); parkOut(B); // they stay in memory and return after Thrug is defeated (do not dispose)
-  if (heroes[idx]?.key === 'villainC' || (ally && ally.key === 'villainC' && heroes[idx] === villainC)) spawnEnemyThrugClone(P);
+  if (thrugInUse()) spawnEnemyThrugClone(P);
   else spawnVillainC(P);
-  if (villainC && heroes[idx] !== villainC) villainC.playable = false;
   wave = 'thrug'; cSpawned = true;
 }
 function finishThrugWave(C, P) {
@@ -331,7 +356,7 @@ function menuState() {
       { label: 'Ally', value: ally && ally !== P ? ally.def.name : 'No ally' },
       { label: 'Resume', value: '' },
     ],
-    note: cUnlocked ? '' : 'Thrug unlocks after you defeat him',
+    note: '',
   };
 }
 function openMenu() {
@@ -442,21 +467,33 @@ function combatFrame(dt, inp) {
   for (const h of [P, ...villains, ally].filter(Boolean)) if (!h.disposed && !free(h)) h.animate(h === P ? dt : wdt, 0);
   for (const v of villains) if (v.legGrabbing) combat.attachLeg(v); // leg grab: ankle pinned to the palm after both poses are evaluated
   if (ally?.legGrabbing) combat.attachLeg(ally);
-  // KO / wave cycle: A and B respawn while the other is still up (existing tests). Once both starters
-  // are down they stay down and Thrug spawns. A and B do not come back until Thrug is defeated, then
-  // the cycle repeats (two weaker enemies, then Thrug, alternating).
+  // KO / wave cycle: a starter only auto-respawns if the other is not in the fight (parked /
+  // disposed, e.g. solo tests). If both are in the fight, a downed starter stays down until the
+  // other also falls, then Thrug spawns after the usual 4s wait. A and B do not come back until
+  // Thrug is defeated, then the cycle repeats (two weaker enemies, then Thrug, alternating).
   if (P.ko && (P.koT += dt) > 3.2) { combat.reset(P, P.pos.clone().setY(city.heightAt(P.pos.x, P.pos.z))); hud.say('Back on your feet'); }
   for (const v of villains) if (v.ko && !v.disposed && !v.parked && !v.playable) v.koT += wdt;
   const A = villains.find(v => v.key === 'villainA'), B = villains.find(v => v.key === 'villainB');
   const liveC = villains.find(v => v.key === 'villainC' && !v.disposed && !v.parked && !v.playable);
-  if (wave !== 'thrug' && A && B && !A.parked && !B.parked && !A.disposed && !B.disposed && A.ko && B.ko && A.koT > 4 && B.koT > 4) {
+  // A starter is "in the fight" only if they're not parked / disposed / playable (solo tests park B).
+  const starterIn = v => !!(v && !v.disposed && !v.parked && !v.playable);
+  const bothStartersDown = starterIn(A) && starterIn(B) && A.ko && B.ko;
+  if (wave !== 'thrug' && bothStartersDown && A.koT > 4 && B.koT > 4) {
     beginThrugWave(P);
   } else if (wave === 'thrug' && liveC && liveC.ko && liveC.koT > 4) {
     finishThrugWave(liveC, P);
   } else {
     for (const v of villains) {
       if (!v.ko || v.disposed || v.parked || v.playable || v.koT <= 4) continue;
-      if (v.key === 'villainA' || v.key === 'villainB') combat.respawnNear(v, P);
+      if (v.key === 'villainA' || v.key === 'villainB') {
+        // A downed starter stays down while the other starter is still in the fight (and while both
+        // wait for Thrug). Previously each respawned 4s after their own KO, so unless both fell within
+        // 4s of each other the first came back and Thrug never spawned. Only a lone starter (the
+        // other parked / disposed, e.g. solo tests) still respawns on their own.
+        const other = v === A ? B : A;
+        if (bothStartersDown || starterIn(other)) continue;
+        combat.respawnNear(v, P);
+      }
     }
   }
   const barList = activeEnemies();
@@ -507,7 +544,7 @@ window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, ge
   get other() { return heroes[idx === 0 || idx === 1 ? idx ^ 1 : 0]; }, hud, camera, get active() { return heroes[idx]; }, switchHero, setCharacter, setAlly,
   input, renderer, quality, begin, step, render,
   setPaused(v) { paused = v; }, get paused() { return paused; }, get menuOpen() { return menuOpen; },
-  openMenu, closeMenu, handleMenuNav, applyMenu, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; },
+  openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; },
   gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; },
   spawnTestEnemy() {
     if (!modelCache?.villainA?.skinned) return null;
