@@ -8,6 +8,7 @@ import { City, BLOCK, HALF } from './city.js';
 import { World } from './world.js';
 import { Traffic } from './traffic.js';
 import { Hero, preloadHeroModels } from './heroes.js';
+import { cloneSkinnedGltf, applyVillainCLook, collectAssets } from './villainc.js';
 import { unlockAudio, setWorldRate, setWorldSfx, slowmoSound } from './audio.js';
 for (const ev of ['pointerdown', 'keydown', 'touchstart']) addEventListener(ev, unlockAudio, { passive: true });
 import { Effects } from './effects.js';
@@ -68,8 +69,21 @@ for (const v of villains) v.isPlayer = false;
 const input = new Input(renderer.domElement), cam = new ThirdPersonCamera(camera), hud = new HUD();
 const combat = new Combat(scene, fx, city, cam, hud);
 Hero.onCrash = (p, a) => combat.shakeNear(p, a);
+Hero.onBoom = (p, pushR, src, scale) => { // playable C: a larger flight-wake push; others use the default 22 m radius
+  combat.lastBoomPush = { r: pushR, scale, key: src.key };
+  const list = [combat.player, ...(combat.enemies || []), combat.ally].filter(h => h && h !== src && !h.disposed && !h.ko && !h.parked);
+  for (const h of list) {
+    const d = h.pos.distanceTo(p); if (d > pushR || d < 1e-4) continue;
+    const dir = h.pos.clone().sub(p); dir.y += 0.2; dir.normalize();
+    const k = (1 - d / pushR) * (18 + 16 * (scale || 1));
+    h.vel.addScaledVector(dir, k / (h.def.mass || 1));
+    if (h.state === 'ground') { h.state = 'air'; h.pos.y += 0.05; }
+  }
+};
 combat.enemies = villains; combat.player = heroes[idx]; for (const v of villains) combat.brainOf(v); // one AI brain each (A leads first)
 const NOINP = { moveX: 0, moveY: 0, lookX: 0, lookY: 0, boost: 0, descend: 0 };
+let modelCache = null, villainC = null, cSpawned = false, cUnlocked = false, ally = null, wave = 'ab'; // 'ab' | 'thrug' — alternating cycle
+let menuOpen = false, pausedByMenu = false, menuCursor = 0, menuRepeat = 0, menuStick = 0;
 
 // post-processing: HDR render -> subtle bloom -> ACES tone map + sRGB
 const composer = new EffectComposer(renderer);
@@ -95,7 +109,7 @@ quality = new QualityManager(q => {
   usePost = q.post; view = q.view; world.setQuality(q); city.detailDist = q.detail ?? 600;
   for (const rt of [composer.renderTarget1, composer.renderTarget2]) { if (rt.samples !== q.msaa) { rt.samples = q.msaa; rt.dispose(); } }
   scene.fog.density = 0.00042 * 1700 / q.view;
-  for (const h of everyone) h.setQuality?.(q);
+  for (const h of everyone) if (!h.disposed) h.setQuality?.(q);
   fx.destruction.setQuality(q);
   if (quality) resize();
 }, { safe: gpuProfile.safe, postOk: gpuProfile.halfFloatRT });
@@ -153,9 +167,12 @@ preloadHeroModels((p, url) => {
   const pretty = name && name.includes('_meshopt') ? `Loading ${name}` : 'Loading heroes…';
   setLoad(p, pretty);
 }).then(models => {
+  modelCache = models || null;
   let fallback = false;
   for (const h of everyone) {
-    const levels = models?.[h.key];
+    let levels = models?.[h.key];
+    // Villain A adopts a skeleton clone so the loaded source stays intact for Villain C (shared geometry, no second download).
+    if (h.key === 'villainA' && levels?.skinned) levels = { skinned: cloneSkinnedGltf(levels.skinned) };
     if (levels && h.adoptModels(levels)) h.setQuality(quality.preset);
     else { fallback = true; console.warn('Using primitive fallback for', h.key); }
   }
@@ -165,16 +182,204 @@ preloadHeroModels((p, url) => {
   markReady(true);
 });
 
-// D-pad left / right swaps heroes: you become the other hero in the same spot (same state / health); the villains stay the enemies
-function switchHero() {
-  const a = heroes[idx], b = heroes[idx ^ 1];
+// Hero swap: Tab/Q is keyboard debug only. D-pad no longer swaps — use the pause-menu Character option.
+// No-arg switchHero still toggles Tiger <-> Centurion so existing tests keep working. After Villain C is unlocked,
+// pass a key (or use the menu) to switch to him.
+function playableRoster() { return heroes.filter(h => (h.key !== 'villainC' || cUnlocked) && !h.disposed); }
+function switchHero(toKey) {
+  const a = heroes[idx];
+  let b = null;
+  if (toKey) b = playableRoster().find(h => h.key === toKey);
+  else if (a?.key === 'villainC') b = heroes[0];
+  else b = heroes[idx ^ 1];
+  if (!b || b === a) return;
   if (a.grabbing) combat.releaseGrab(a); if (a.legGrabbing) combat.releaseLeg(a);
+  if (b.grabbing) combat.releaseGrab(b); if (b.legGrabbing) combat.releaseLeg(b);
   for (const h of [a, b]) { h.action = null; h.endSuper(); h.endSprint(); h.landT = 0; h.flip = null; }
   b.pos.copy(a.pos); b.vel.copy(a.vel); b.yaw = a.yaw; b.state = a.state; b.charge = 0; b.flyBlend = a.flyBlend; b.hp = a.hp; b.ko = a.ko; b.koT = a.koT;
   b.ragdoll = a.ragdoll; if (!b.ragdoll) b.rig.body.rotation.set(0, 0, 0);
-  a.ragdoll = null; a.dodge = null; a.rig.body.rotation.set(0, 0, 0); a.silence?.(); a.setVisible(false); b.setVisible(true);
-  idx ^= 1; b.isPlayer = true; a.isPlayer = true;
-  hud.say(`You: ${heroes[idx].def.name}`);
+  a.ragdoll = null; a.dodge = null; a.rig.body.rotation.set(0, 0, 0); a.silence?.();
+  if (ally === b) { ally = a; combat.ally = a; a.parked = false; a.isPlayer = false; a.setVisible(true); }
+  else { a.setVisible(false); a.parked = true; }
+  b.parked = false; b.setVisible(true); b.isPlayer = true;
+  idx = heroes.indexOf(b);
+  if (ally === b) { ally = null; combat.ally = null; }
+  hud.say(`You: ${b.def.name}`);
+}
+function setCharacter(key) { switchHero(key); }
+function setAlly(key) {
+  const P = heroes[idx];
+  if (ally && ally !== P) { ally.setVisible(false); ally.parked = true; ally.silence?.(); }
+  if (!key) { ally = null; combat.ally = null; hud.say('No ally'); return; }
+  const h = playableRoster().find(x => x.key === key);
+  if (!h || h === P) { ally = null; combat.ally = null; return; }
+  ally = h; h.parked = false; h.isPlayer = false; h.playable = h.key === 'villainC' ? true : h.playable;
+  combat.ally = h; combat.brainOf(h);
+  const off = new THREE.Vector3(Math.cos(P.yaw + 1.15) * 8, 0, Math.sin(P.yaw + 1.15) * 8);
+  combat.reset(h, P.pos.clone().add(off).setY(Math.max(P.pos.y, city.heightAt(P.pos.x + off.x, P.pos.z + off.z))));
+  h.state = P.state === 'ground' ? 'ground' : 'fly';
+  h.setVisible(true);
+  hud.say(`Ally: ${h.def.name}`);
+}
+function sourceAssets() { return collectAssets(modelCache?.villainA?.skinned?.scene); }
+function disposeStarter(v) {
+  if (!v || v.disposed) return;
+  const keep = v.key === 'villainA' ? sourceAssets() : { geos: new Set(), texs: new Set() };
+  if (villainC?.rig?.root) collectAssets(villainC.rig.root, keep.geos, keep.texs);
+  v.disposeInstance({ keepGeometry: keep.geos, keepTextures: keep.texs });
+}
+function parkOut(v) {
+  if (!v || v.disposed) return;
+  if (v.grabbing) combat.releaseGrab(v);
+  if (v.legGrabbing) combat.releaseLeg(v);
+  if (v.legGrabbedBy) combat.releaseLeg(v.legGrabbedBy);
+  v.action = null; v.ragdoll = null;
+  combat.reset(v, v.pos);
+  v.parked = true; v.ko = false; v.setVisible(false);
+}
+function entranceFor(C, P) {
+  const a = P.yaw + Math.PI + (Math.random() - 0.5) * 0.6;
+  const dist = 38, lx = P.pos.x + Math.sin(a) * dist, lz = P.pos.z + Math.cos(a) * dist;
+  const landY = Math.max(P.pos.y, city.heightAt(lx, lz, 2)) + 10;
+  C.pos.set(lx, landY + 72, lz); C.yaw = Math.atan2(P.pos.x - lx, P.pos.z - lz);
+  C.state = 'fly'; C.vel.set(0, -48, 0); C.entranceT = 1.7; C.entranceLand = landY;
+}
+function adoptThrugModel(C) {
+  const cloned = cloneSkinnedGltf(modelCache.villainA.skinned);
+  applyVillainCLook(cloned.scene);
+  C.adoptModels({ skinned: cloned }); // must be { skinned } so he gets the skeleton, clips and fists
+  C.setQuality?.(quality.preset);
+  if (gpuProfile.safe) eachTexture(C.rig.root, t => capTexture(t, gpuProfile.texCap));
+  try { const seen = new Set(); eachTexture(C.rig.root, t => { if (!seen.has(t)) { seen.add(t); renderer.initTexture(t); } }); } catch (e) {}
+  noShadows(C.rig.root);
+  C.rig.root.traverse(o => { if (/cape/i.test(o.name || '')) o.visible = false; });
+}
+
+function spawnVillainC(P) {
+  if (!modelCache?.villainA?.skinned) return null;
+  // Reuse the existing Thrug (after a previous cycle) rather than loading a second copy
+  if (villainC && !villainC.disposed && !villainC._waveClone) {
+    const C = villainC;
+    C.playable = false; C.parked = false; C.isPlayer = false; C.ko = false; C.hp = C.maxHp;
+    C.action = null; C.ragdoll = null;
+    entranceFor(C, P); C.setVisible(true);
+    cSpawned = true; wave = 'thrug';
+    hud.say('Thrug arrives!');
+    return C;
+  }
+  const C = new Hero('villainC', scene, fx);
+  adoptThrugModel(C);
+  entranceFor(C, P); C.isPlayer = false; C.setVisible(true);
+  villains.push(C); everyone.push(C); combat.brainOf(C);
+  villainC = C; cSpawned = true; wave = 'thrug';
+  hud.say('Thrug arrives!');
+  return C;
+}
+function spawnEnemyThrugClone(P) {
+  if (!modelCache?.villainA?.skinned) return null;
+  const C = new Hero('villainC', scene, fx);
+  adoptThrugModel(C);
+  entranceFor(C, P); C.isPlayer = false; C.playable = false; C._waveClone = true; C.setVisible(true);
+  villains.push(C); everyone.push(C); combat.brainOf(C);
+  cSpawned = true; wave = 'thrug';
+  hud.say('Thrug arrives!');
+  return C;
+}
+function beginThrugWave(P) {
+  const A = villains.find(v => v.key === 'villainA');
+  const B = villains.find(v => v.key === 'villainB');
+  parkOut(A); parkOut(B); // they stay in memory and return after Thrug is defeated (do not dispose)
+  if (heroes[idx]?.key === 'villainC' || (ally && ally.key === 'villainC' && heroes[idx] === villainC)) spawnEnemyThrugClone(P);
+  else spawnVillainC(P);
+  if (villainC && heroes[idx] !== villainC) villainC.playable = false;
+  wave = 'thrug'; cSpawned = true;
+}
+function finishThrugWave(C, P) {
+  if (C?._waveClone) {
+    const keep = sourceAssets();
+    if (villainC?.rig?.root) collectAssets(villainC.rig.root, keep.geos, keep.texs);
+    C.disposeInstance({ keepGeometry: keep.geos, keepTextures: keep.texs });
+  } else if (C) {
+    if (!cUnlocked) unlockVillainC(C);
+    else { C.playable = true; parkOut(C); }
+  }
+  const A = villains.find(v => v.key === 'villainA');
+  const B = villains.find(v => v.key === 'villainB');
+  for (const v of [A, B]) {
+    if (!v || v.disposed) continue;
+    v.parked = false; v.setVisible(true);
+    combat.respawnNear(v, P);
+  }
+  cSpawned = false; wave = 'ab';
+  hud.say('The villains return!');
+}
+function unlockVillainC(C) {
+  if (!C || cUnlocked) return;
+  cUnlocked = true; C.playable = true;
+  if (C.legGrabbing) combat.releaseLeg(C); if (C.legGrabbedBy) combat.releaseLeg(C.legGrabbedBy);
+  combat.reset(C, C.pos); C.setVisible(false); C.parked = true; C.ko = false;
+  if (!heroes.includes(C)) heroes.push(C);
+  hud.say('Thrug is now playable — Menu / Esc to switch');
+}
+function activeEnemies() { return villains.filter(v => !v.disposed && !v.parked && !v.playable); }
+function menuState() {
+  const P = heroes[idx];
+  return {
+    cursor: menuCursor,
+    rows: [
+      { label: 'Character', value: P?.def?.name || '' },
+      { label: 'Ally', value: ally && ally !== P ? ally.def.name : 'No ally' },
+      { label: 'Resume', value: '' },
+    ],
+    note: cUnlocked ? '' : 'Thrug unlocks after you defeat him',
+  };
+}
+function openMenu() {
+  if (!started) return;
+  menuOpen = true; pausedByMenu = !paused; paused = true;
+  document.exitPointerLock?.();
+  hud.openPause(menuState());
+}
+function closeMenu() {
+  menuOpen = false; hud.closePause();
+  if (pausedByMenu) paused = false;
+  pausedByMenu = false;
+}
+function cycleArr(arr, cur, dir) {
+  const i = Math.max(0, arr.findIndex(x => x === cur));
+  return arr[(i + dir + arr.length * 8) % arr.length];
+}
+function applyMenu(dir) { // dir -1 / +1 cycles the selected row; 0 confirms
+  const P = heroes[idx], chars = playableRoster(), allies = [null, ...chars.filter(h => h !== P)];
+  if (menuCursor === 0) {
+    const next = cycleArr(chars, P, dir || 1); if (next && next !== P) switchHero(next.key);
+  } else if (menuCursor === 1) {
+    const cur = ally && ally !== P ? ally : null;
+    const next = cycleArr(allies, cur, dir || 1);
+    setAlly(next ? next.key : null);
+  } else if (dir === 0) closeMenu();
+  hud.renderPause(menuState());
+}
+function handleMenuNav(dt, inp) {
+  menuRepeat -= dt;
+  const stickY = inp.moveY, stickX = inp.moveX;
+  let up = inp.duPressed, down = inp.ddPressed, left = inp.dlPressed, right = inp.drPressed;
+  if (menuRepeat <= 0) {
+    if (stickY > 0.6) { up = true; menuRepeat = 0.22; }
+    else if (stickY < -0.6) { down = true; menuRepeat = 0.22; }
+    else if (stickX > 0.6) { right = true; menuRepeat = 0.22; }
+    else if (stickX < -0.6) { left = true; menuRepeat = 0.22; }
+  }
+  if (up) { menuCursor = (menuCursor + 2) % 3; hud.renderPause(menuState()); }
+  if (down) { menuCursor = (menuCursor + 1) % 3; hud.renderPause(menuState()); }
+  if (left) applyMenu(-1);
+  if (right) applyMenu(1);
+  if (inp.jumpPressed) applyMenu(0);
+  if (inp.cancelPressed) closeMenu();
+}
+function gpuMemory() {
+  const m = renderer.info.memory;
+  return { geometries: m.geometries, textures: m.textures };
 }
 const lockPt = new THREE.Vector3();
 const free = h => !h.ragdoll && !h.grabbedBy && !h.slammedBy && !h.legGrabbedBy;
@@ -199,27 +404,66 @@ function stepSlowmo(dt) { // ease the world clock in log space so 1 -> 0.1 feels
 function combatFrame(dt, inp) {
   combat.prepareInput(dt, inp); // bumper tap vs hold
   const cur = heroes[idx];
-  if (inp?.swapPressed && !cur.grabbedBy && !cur.legGrabbedBy && !cur.slammedBy && cur.action?.type !== 'counter') switchHero(); // D-pad left / right
+  if (inp?.swapPressed && !cur.grabbedBy && !cur.legGrabbedBy && !cur.slammedBy && cur.action?.type !== 'counter') switchHero(); // Tab / Q debug
   const P = heroes[idx];
+  // prey() / aiInput run before combat.update(), so publish the current player and ally first.
+  // Otherwise a just-swapped hero leaves this.player pointing at the parked previous character,
+  // and a force-leg-grab (or any AI attack) can attach to the wrong body.
+  combat.player = P;
+  combat.ally = (ally && ally !== P && !ally.disposed && !ally.parked) ? ally : null;
   if (canToggleSlowmo(P, dt) && inp?.yPressed) { if (slow.byDodge) slow.byDodge = false; else setSlowmo(!slow.on); } // Y during a dodge window: keep the slow motion on // (grabbed: combat.update turns Y into the counter)
   stepSlowmo(dt); const wdt = dt * slow.rate; // world time
   if (free(P)) P.update(dt, P.ko ? NOINP : inp, cam, city);
   setWorldSfx(true);
-  for (const v of villains) { const ai = v.parked ? NOINP : combat.aiInput(wdt, v, P); if (free(v)) v.update(wdt, ai, v.aiCam, city); }
+  for (const v of villains) {
+    if (v.disposed || v.playable) continue;
+    if (v.entranceT > 0) {
+      v.entranceT -= wdt;
+      const land = v.entranceLand ?? city.heightAt(v.pos.x, v.pos.z, 2) + 8;
+      v.vel.y = Math.max(-70, v.vel.y - 28 * wdt); v.pos.y += v.vel.y * wdt;
+      if (v.pos.y <= land || v.entranceT <= 0) { v.pos.y = Math.max(v.pos.y, land); v.vel.set(0, 0, 0); v.entranceT = 0; v.state = 'fly'; }
+      if (free(v)) v.update(wdt, NOINP, v.aiCam || { forward: new THREE.Vector3(0, 0, 1), flatForward: new THREE.Vector3(0, 0, 1), right: new THREE.Vector3(-1, 0, 0), yawFacing: v.yaw }, city);
+      continue;
+    }
+    const tgt = combat.prey(v, wdt) || P;
+    const ai = v.parked ? NOINP : combat.aiInput(wdt, v, tgt);
+    if (free(v)) v.update(wdt, ai, v.aiCam, city);
+  }
+  if (ally && ally !== P && !ally.disposed && !ally.parked) {
+    const ai = combat.allyInput(wdt, ally, P);
+    if (free(ally)) ally.update(wdt, ai, ally.aiCam, city);
+  }
   setWorldSfx(false);
-  const live = villains.some(v => v.parked) ? villains.filter(v => !v.parked) : villains; // tests can park villain B out of the fight
+  const live = activeEnemies().filter(v => !v.entranceT); // tests can park a villain out of the fight; disposed / unlocked C are excluded
+  combat.ally = (ally && ally !== P && !ally.disposed && !ally.parked) ? ally : null;
   combat.update(dt, P, live, P.ko ? null : inp, cam.forward, wdt);
   combat.updateLock(dt, P, live, inp);
   const L = combat.lockTarget(); cam.lockTarget = L ? combat.chest(L, lockPt) : null;
-  for (const h of [P, ...villains]) if (!free(h)) h.animate(h === P ? dt : wdt, 0);
+  for (const h of [P, ...villains, ally].filter(Boolean)) if (!h.disposed && !free(h)) h.animate(h === P ? dt : wdt, 0);
   for (const v of villains) if (v.legGrabbing) combat.attachLeg(v); // leg grab: ankle pinned to the palm after both poses are evaluated
-  // KO -> respawn (villains come back at full 700 HP a short way off)
+  if (ally?.legGrabbing) combat.attachLeg(ally);
+  // KO / wave cycle: A and B respawn while the other is still up (existing tests). Once both starters
+  // are down they stay down and Thrug spawns. A and B do not come back until Thrug is defeated, then
+  // the cycle repeats (two weaker enemies, then Thrug, alternating).
   if (P.ko && (P.koT += dt) > 3.2) { combat.reset(P, P.pos.clone().setY(city.heightAt(P.pos.x, P.pos.z))); hud.say('Back on your feet'); }
-  for (const v of villains) if (v.ko && (v.koT += wdt) > 4) combat.respawnNear(v, P);
-  hud.bars(P, villains, combat.inCombat(P, villains), dt, combat.lockTarget());
-  hud.grab(combat.grabState(P, villains), input.state.hasPad, P.def.style === 'fire');
-  const G = villains.find(v => v.grabbing === P || v.legGrabbing === P);
-  hud.counter(!!G && combat.canCounter(P), G || villains[0], camera, dt); // Y prompt over the grabber's head, only while they hold you (choke or leg grab: 1.5 s)
+  for (const v of villains) if (v.ko && !v.disposed && !v.parked && !v.playable) v.koT += wdt;
+  const A = villains.find(v => v.key === 'villainA'), B = villains.find(v => v.key === 'villainB');
+  const liveC = villains.find(v => v.key === 'villainC' && !v.disposed && !v.parked && !v.playable);
+  if (wave !== 'thrug' && A && B && !A.parked && !B.parked && !A.disposed && !B.disposed && A.ko && B.ko && A.koT > 4 && B.koT > 4) {
+    beginThrugWave(P);
+  } else if (wave === 'thrug' && liveC && liveC.ko && liveC.koT > 4) {
+    finishThrugWave(liveC, P);
+  } else {
+    for (const v of villains) {
+      if (!v.ko || v.disposed || v.parked || v.playable || v.koT <= 4) continue;
+      if (v.key === 'villainA' || v.key === 'villainB') combat.respawnNear(v, P);
+    }
+  }
+  const barList = activeEnemies();
+  hud.bars(P, barList, combat.inCombat(P, barList), dt, combat.lockTarget());
+  hud.grab(combat.grabState(P, barList), input.state.hasPad, P.def.style === 'fire');
+  const G = [...barList, ally].filter(Boolean).find(v => v.grabbing === P || v.legGrabbing === P);
+  hud.counter(!!G && combat.canCounter(P), G || barList[0], camera, dt); // Y prompt over the grabber's head
   hud.telegraph(combat.warningState(camera)); // faint yellow 1.2 s wind-up (CSS + sprite; works with post-processing off)
 }
 const clock = new THREE.Clock();
@@ -227,17 +471,19 @@ let paused = false;
 function render() { if (contextLost) return; if (usePost) composer.render(); else renderer.render(scene, camera); }
 function frame() {
   requestAnimationFrame(frame);
-  if (paused) return;
+  if (paused && !menuOpen) return; // tests / setPaused: rAF idle; the pause menu still needs tick() for navigation
   tick(clock.getDelta());
 }
 function tick(raw) { // one full game frame (tests drive it directly with a fixed raw dt)
   const dt = Math.min(raw, 1 / 20);
   const inp = input.update(dt);
   if (inp.anyPressed || inp.superPressed) unlockAudio(); // controller presses (may not count as a gesture everywhere)
+  if (started && inp.menuPressed) { if (menuOpen) closeMenu(); else openMenu(); }
+  if (menuOpen) { handleMenuNav(dt, inp); return; } // world is frozen while the pause menu is open
   if (inp.hudPressed) hud.toggle();
   if (inp.qualityPressed) hud.say('Graphics: ' + quality.cycle());
   const h = heroes[idx];
-  if (!started) { if (assetsReady && inp.anyPressed) begin(); cam.update(dt, { lookX: dt * 0.1, lookY: 0 }, h, city); h.animate(dt, 0); for (const v of villains) v.animate(dt, 0); }
+  if (!started) { if (assetsReady && inp.anyPressed) begin(); cam.update(dt, { lookX: dt * 0.1, lookY: 0 }, h, city); h.animate(dt, 0); for (const v of villains) if (!v.disposed) v.animate(dt, 0); }
   else {
     combatFrame(dt, inp); cam.update(dt, inp, heroes[idx], city);
   }
@@ -258,5 +504,19 @@ frame();
 // debug/screenshot hook
 window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, get enemy() { return villains[0]; }, get focus() { return combat.focus(heroes[idx], cam.forward); },
   solo(on = true) { const B = villains[1]; if (on) { combat.reset(B, heroes[idx].pos.clone().add(new THREE.Vector3(2500, 0, 2500)).setY(0)); B.parked = true; } else { B.parked = false; combat.respawnNear(B, heroes[idx]); } }, // tests: park villain B far away
-  get other() { return heroes[idx ^ 1]; }, hud, camera, get active() { return heroes[idx]; }, switchHero, input, renderer, quality, begin, step, render,
-  setPaused(v) { paused = v; }, scene, THREE, gpuProfile, slow, setSlowmo, SLOWMO, traffic, fx, tick, get contextLosses() { return contextLosses; }, prewarm, get ready() { return assetsReady; }, markReady };
+  get other() { return heroes[idx === 0 || idx === 1 ? idx ^ 1 : 0]; }, hud, camera, get active() { return heroes[idx]; }, switchHero, setCharacter, setAlly,
+  input, renderer, quality, begin, step, render,
+  setPaused(v) { paused = v; }, get paused() { return paused; }, get menuOpen() { return menuOpen; },
+  openMenu, closeMenu, handleMenuNav, applyMenu, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; },
+  gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; },
+  spawnTestEnemy() {
+    if (!modelCache?.villainA?.skinned) return null;
+    const e = new Hero('villainA', scene, fx);
+    e.adoptModels({ skinned: cloneSkinnedGltf(modelCache.villainA.skinned) });
+    e.setQuality?.(quality.preset); noShadows(e.rig.root);
+    const P = heroes[idx];
+    combat.reset(e, P.pos.clone().add(new THREE.Vector3(0, 0, 16))); e.isPlayer = false; e.parked = false; e.setVisible(true);
+    villains.push(e); everyone.push(e); combat.brainOf(e);
+    return e;
+  },
+  scene, THREE, gpuProfile, slow, setSlowmo, SLOWMO, traffic, fx, tick, get contextLosses() { return contextLosses; }, prewarm, get ready() { return assetsReady; }, markReady };

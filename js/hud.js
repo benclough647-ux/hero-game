@@ -76,6 +76,33 @@ export class HUD {
     this.tgEl.style.background = `radial-gradient(ellipse 70% 70% at ${px}% ${py}%, rgba(255,220,90,0) 40%, rgba(255,205,60,${(0.28 * st.k).toFixed(3)}) 100%)`;
     this.tgEl.style.display = 'block'; this.tgEl.style.opacity = (0.9).toFixed(2);
   }
+  // Pause menu: simple HTML/CSS overlay (Xbox-safe, no post-processing, no backdrop-filter).
+  ensurePause() {
+    if (this.pm) return;
+    const css = document.createElement('style');
+    css.textContent = `#pauseMenu{position:fixed;inset:0;z-index:20;display:none;align-items:center;justify-content:center;background:rgba(6,10,18,.72);font-family:Segoe UI,Arial,sans-serif;color:#fff}`
+      + `#pauseMenu .box{min-width:min(640px,88vw);max-width:880px;padding:28px 32px 22px;background:rgba(8,14,24,.92);border:2px solid #fff4;border-radius:14px;box-shadow:0 12px 40px #000a}`
+      + `#pauseMenu h2{margin:0 0 18px;letter-spacing:.28em;font-size:clamp(22px,2.4vw,36px);text-align:center}`
+      + `#pauseMenu .row{display:flex;justify-content:space-between;align-items:center;gap:24px;padding:12px 16px;margin:6px 0;border-radius:8px;font-size:clamp(18px,1.8vw,28px);letter-spacing:.08em}`
+      + `#pauseMenu .row.sel{background:#ffd40022;border:2px solid #ffd400;box-shadow:0 0 16px #ffbf0044}`
+      + `#pauseMenu .row .val{color:#ffe08a;font-weight:700}`
+      + `#pauseMenu .hint{margin-top:16px;text-align:center;opacity:.8;font-size:clamp(13px,1.2vw,18px);letter-spacing:.04em;line-height:1.45}`
+      + `#pauseMenu .note{margin-top:8px;text-align:center;opacity:.65;font-size:clamp(12px,1.1vw,16px)}`;
+    document.head.appendChild(css);
+    const d = document.createElement('div'); d.id = 'pauseMenu';
+    d.innerHTML = '<div class="box"><h2>PAUSED</h2><div id="pmRows"></div><div class="hint">D-pad / left stick move · A select · B / Menu / Esc resume</div><div class="note" id="pmNote"></div></div>';
+    document.body.appendChild(d);
+    this.pm = d; this.pmRows = d.querySelector('#pmRows'); this.pmNote = d.querySelector('#pmNote');
+  }
+  openPause(st) { this.ensurePause(); this.pm.style.display = 'flex'; this.renderPause(st); }
+  closePause() { if (this.pm) this.pm.style.display = 'none'; }
+  renderPause(st) {
+    if (!this.pmRows) return;
+    this.pmRows.innerHTML = (st.rows || []).map((r, i) =>
+      `<div class="row${i === st.cursor ? ' sel' : ''}"><span>${r.label}</span><span class="val">${r.value || ''}</span></div>`
+    ).join('');
+    if (this.pmNote) this.pmNote.textContent = st.note || '';
+  }
   say(msg) { this.toast.textContent = msg; this.toast.style.opacity = 1; this.toastT = 2; }
   update(h, pad, dt, extra = '') {
     if ((this.toastT -= dt) < 0 && this.toast.style.opacity !== '0') this.toast.style.opacity = 0;

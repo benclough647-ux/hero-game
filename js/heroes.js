@@ -172,6 +172,18 @@ export const HERO_DEFS = {
     villain: true, hp: 700, flyPitch: 0.8, flyHand: 'spread', color: '#d8dce4', thumbTuck: [0.5, 0.3, 0, 0] },
   villainB: { name: 'VILLAIN B', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0,
     villain: true, hp: 700, flyPitch: 0.8, flyHand: 'spread', color: '#e8c070', thumbTuck: [0.5, 0.3, 0, 0] },
+  // Thrug reuses Villain A's 1.83 m rig with a *proportional* scale-up to Tiger height (no X/Z bulk inflate).
+  // Body-shape hook: def.bodyMorph / def.bodyBones or Hero.bodyShapeHooks.villainC (morph targets or bone scales)
+  // from /workspace/gideon/thrug_body/ can be dropped in later — do not invent a mesh reshape here.
+  // flyPose / flyClip / flyBones / flyHand: hook for a unique flight pose (arms by his sides, slightly bent,
+  // one knee slightly bent). Gideon is authoring the exact pose in /workspace/gideon/villain3_pose/. Until a
+  // fly_villainC (or flyClip) clip / flyBones map is dropped in, this falls back to Villain A's fly_hover / fly_fast
+  // and the 'spread' hand pose. Used whether C is an enemy, a playable hero, or an ally.
+  villainC: { name: 'THRUG', height: 2.13, build: centurionModel, run: 16, sprint: 34, fly: 135, flyBoost: 480, flyAccel: 3.5, turn: 6, style: 'clean', tackleSpeed: 240, mass: 1.3,
+    villain: true, hp: 3000, punchPower: 1.5, flyPitch: 1.48, flyHand: 'villainC', thumbTuck: [0.5, 0.3, 0, 0], // flyPitch 1.48: face-down, level
+    color: '#d02030', scaleRig: true, tornado: true, flightBoomScale: 1.65, tornadoBoomScale: 2.2, grabSpeed: 3,
+    flyPose: 'villainC', flyClip: 'fly_villain3_armsdown', flyClipCruiseOnly: true, flyBones: null,
+    bodyMorph: { thrug_muscle: 1 }, bodyBones: null }, // modest Thrug-only body morph in villain_a_skinned.glb (Villain A keeps weight 0)
 };
 export const PLAYABLE = ['tiger', 'centurion'];
 export const VILLAINS = ['villainA', 'villainB'];
@@ -189,6 +201,9 @@ export const HAND_POSES = {
   relaxed: { prox: 0.4, dist: 0.5, spread: 0.04, thumb: 0.3, wrist: 0 },
   claw:    { prox: 0.55, dist: 0.95, spread: 0.28, thumb: 0.45, wrist: -0.25 },
   spread:  { prox: 0.06, dist: 0.05, spread: 0.2, thumb: 0.05, wrist: -0.3 },          // villains flying: open hands trailing behind (pose ref)
+  // Villain C flight-hand hook: currently a copy of 'spread'. Replace this (and/or drop in flyBones / a fly_c clip)
+  // when the unique arms-by-sides pose is ready — do not invent the pose here.
+  villainC:{ prox: 0.85, dist: 0.95, spread: 0.02, thumb: 0.45, wrist: 0.08 },         // flying: loose, half-curled fists (arms-down clip)
 };
 export const BANK = { gain: 0.32, max: 0.35, boostExtra: 0.12, dead: 0.04, rate: 4 };
 const SUPER_MULT = 1.45; // 2.5 (800 m/s) -> 1.9 (608) -> 1.45: Ben "slow it by half" = half the bonus over boost -> 464 m/s (boost 320)
@@ -576,10 +591,11 @@ function buildHands(B, scene, A, k) {
     sides[sd] = { hand, palm, palmN, palmPos, fistPos, fingers, wristAx, jet };
     if (pl.length() < 0.15 * k) v2 = true; // a real palm-centre marker (tools/rig/cent_hands): realistic hands v2
   }
-  return { sides, v2, w: { fist: 0, open: 0, knife: 0, relaxed: 1, claw: 0, spread: 0 }, q: { prox: 0, dist: 0, spread: 0, thumb: 0, wrist: 0 } };
+  return { sides, v2, w: { fist: 0, open: 0, knife: 0, relaxed: 1, claw: 0, spread: 0, villainC: 0 }, q: { prox: 0, dist: 0, spread: 0, thumb: 0, wrist: 0 } };
 }
 
 export class Hero {
+  static bodyShapeHooks = {}; // key -> { morphs, bones } for a later Thrug-only body shape; empty until dropped in
   constructor(key, scene, effects) {
     this.key = key; this.def = HERO_DEFS[key]; this.fx = effects; this.scene = scene;
     this.rig = this.def.build(); this.rig.root.scale.setScalar(this.def.height / 1.83);
@@ -589,7 +605,7 @@ export class Hero {
     this.pos = V(0, 0, 0); this.vel = V(); this.state = 'ground'; this.yaw = 0; this.bank = 0; this.flyBlend = 0; this.charge = 0; this.phase = 0; this.t = 0;
     this.heldJump = 0; this.sprintT = 0;
     // combat state
-    this.hp = this.def.hp ?? MAX_HP; this.maxHp = this.def.hp ?? MAX_HP; this.invulnT = 0; this.slammedBy = null; this.knockT = 0; this.action = null; this.cd = { blast: 0, tackle: 0, punch: 0, dodge: 0, recover: 0 };
+    this.hp = this.def.hp ?? MAX_HP; this.maxHp = this.def.hp ?? MAX_HP; this.invulnT = 0; this.slammedBy = null; this.knockT = 0; this.action = null; this.cd = { blast: 0, tackle: 0, punch: 0, dodge: 0, recover: 0, tornado: 0 };
     this.ragdoll = null; this.grabbedBy = null; this.grabbing = null; this.ko = false; this.aim = V(0, 0, 1); this.shoulders = null;
     this.arm = { rx: 0, rz: 0, lx: 0, lz: 0 }; this.upright = 0; this.lastHitT = -99;
     this.superSpeed = false; this.superT = 0; this.superIdle = 0; this.boomKick = 0; this.visibleFlag = true;
@@ -648,12 +664,14 @@ export class Hero {
       }
     }
   }
+  boomScale() { return (this.isPlayer && this.def.tornado) ? (this.def.flightBoomScale || 1.65) : 1; }
+  notifyBoom() { const k = this.boomScale(), pushR = 22 * k; Hero.onBoom?.(this.pos, pushR, this, k); return k; }
   sonicBoom(cam) {
     const fire = this.def.style === 'fire';
     const dir = this.vel.lengthSq() > 25 ? this.vel.clone().normalize() : (cam?.forward ? cam.forward.clone() : new THREE.Vector3(Math.sin(this.yaw), 0, Math.cos(this.yaw)));
     this.superSpeed = true; this.superT = 0; this.superIdle = 0; this.boomKick = 1; this.jetKick = 1;
     this.vel.addScaledVector(dir, this.def.flyBoost * 0.6);
-    this.fx.sonicBoom(this.pos.clone().add(new THREE.Vector3(0, 0.4, 0)), dir, { fire, follow: this.pos });
+    this.fx.sonicBoom(this.pos.clone().add(new THREE.Vector3(0, 0.4, 0)), dir, { fire, follow: this.pos, scale: this.boomScale() }); this.notifyBoom();
     if (fire) { // Temper Tiger: the jets ignite into a huge fireball on top of the sonic boom
       this.fireBurst(this.pos, 120, 30);
       this.fx.fireExplosion?.(this.pos.clone().add(new THREE.Vector3(0, 1.1, 0)), dir, this.pos);
@@ -669,14 +687,14 @@ export class Hero {
     const p = this.pos.clone().add(new THREE.Vector3(0, 0.9, 0)).addScaledVector(dir, 0.8);
     this.impactBooms = (this.impactBooms || 0) + 1; this.boomKick = 1; this.jetKick = 1;
     if (fire) { this.fireBurst(this.pos, 110, 28); this.fx.fireExplosion?.(p, dir, this.pos); fireBoomSound(); }
-    else this.fx.sonicBoom(p, dir, { fire: false, follow: this.pos });
+    else this.fx.sonicBoom(p, dir, { fire: false, follow: this.pos, scale: this.boomScale() }); this.notifyBoom();
     sonicBoomSound(fire); Hero.onCrash?.(this.pos, this.isPlayer ? 0.8 : 0.5);
   }
   // villains: the same shockwave ring + vapour cone + boom when they kick into boost flight (no super speed: gameplay unchanged);
   // the sound is attenuated by the distance to the camera
   villainBoom() {
     const dir = this.vel.lengthSq() > 25 ? this.vel.clone().normalize() : new THREE.Vector3(Math.sin(this.yaw), 0, Math.cos(this.yaw));
-    this.fx.sonicBoom(this.pos.clone().add(new THREE.Vector3(0, 0.4, 0)), dir, { fire: false, follow: this.pos });
+    this.fx.sonicBoom(this.pos.clone().add(new THREE.Vector3(0, 0.4, 0)), dir, { fire: false, follow: this.pos, scale: this.boomScale() }); this.notifyBoom();
     const cam = this.fx.viewer, d = cam ? cam.position.distanceTo(this.pos) : 0, vol = 1 / (1 + Math.pow(d / VBOOM.ref, 1.5));
     this.boomCount = (this.boomCount || 0) + 1; this.lastBoom = { d, vol };
     sonicBoomSound(false, vol);
@@ -749,6 +767,8 @@ export class Hero {
       if (o.isMesh) {
         o.frustumCulled = false; // skinned bounds don't follow the pose (flight, ragdoll)
         if (/mohawk/i.test(o.name || '') || /mohawk/i.test(o.parent?.name || '')) return;
+        if (o.userData.forceHidden) { o.visible = false; return; }
+        if (o.userData.keepVisible) return; // decals stay visible at both LODs
         (/_lod1$/i.test(o.name) ? lod1 : lod0).push(o);
       }
     });
@@ -800,6 +820,12 @@ export class Hero {
       body.add(this.glow); this.glow.position.set(0, 0.15, 0.12);
     }
     mixer.update(0);
+    if (this.def.scaleRig) {
+      // Proportional scale-up only (same X/Y/Z). A bulk/X-Z inflate made Thrug look puffy — do not bring that back.
+      const sc = this.def.height / 1.83;
+      model.scale.setScalar(sc);
+    }
+    this.applyBodyShape();
     return true;
   }
   // choose clip weights from game state, crossfade, then add aim offsets on top of the pose
@@ -825,6 +851,7 @@ export class Hero {
       else if (act && act.beam) { tgt.fly_hover = 1; } // beam in flight: the body stands upright, so drop the cruise pose (Centurion's raised fist) and brace in the hover stance
       else if (has('fly_boost')) { const bz = this.boostBlend; tgt.fly_hover = 1 - fb; tgt.fly_fast = fb * (1 - bz); tgt.fly_boost = fb * bz; } // Tiger: hover -> cruise -> full burn
       else { tgt.fly_hover = 1 - fb; tgt.fly_fast = fb; }
+      this.remapFlyClips(tgt, has);
       const hold = act && act.type === 'tackle' && act.mode && act.mode !== 'drive';
       if (act && act.type === 'counter' && has(act.clip)) { over = act.clip; overW = 1; drive(act.clip, act.t); } // grab counter (kick / slam / leg-grab curl punch), flip included
       else if (act && act.type === 'leggrab' && has('leg_grab_spin')) { over = 'leg_grab_spin'; overW = 1; drive('leg_grab_spin', act.t); } // rival: seize the leg, giant swing, fling
@@ -874,12 +901,18 @@ export class Hero {
     }
     if (!rd && this.lungeW > 0.01) this.supermanPose(this.lungeW);
     if (A.hand) this.handLayer(dt, rd, act, tgt, sum);
+    if (!rd && this.state === 'fly' && !(act && (act.type === 'punch' || act.type === 'tackle' || act.type === 'leggrab' || act.type === 'tornado' && act.punched)))
+      this.applyFlyPoseHook();
     for (const e of BQ) e.last.copy(e.b.quaternion); // what we left in each bone (compared after the next mixer update)
     // LOD: swap to the decimated meshes (same skeleton) when the camera is far
     if (A.lod1.length) {
       const cam = Hero.viewer; const d = cam ? cam.position.distanceTo(this.pos) : 0;
       const low = this.qualityName === 'Low' ? d > 7 : d > 16;
-      if (low !== A.lowNow) { A.lowNow = low; for (const m of A.lod0) m.visible = !low; for (const m of A.lod1) m.visible = low; }
+      if (low !== A.lowNow) {
+        A.lowNow = low;
+        for (const m of A.lod0) if (!m.userData.forceHidden && !m.userData.keepVisible) m.visible = !low;
+        for (const m of A.lod1) if (!m.userData.forceHidden && !m.userData.keepVisible) m.visible = low;
+      }
     }
   }
   // Superman punch pose (world-space aims, so it works at any body pitch): punching fist driven forward along the aim,
@@ -902,7 +935,7 @@ export class Hero {
   handLayer(dt, rd, act, tgt, sum) {
     const H = this.anim.hand, fire = this.def.style === 'fire', P = HAND_POSES, W = H.w;
     const strike = act && !act.beam && (act.type === 'punch' || act.type === 'tackle' || act.type === 'counter' || act.type === 'blast');
-    const fast = this.anim.w.fly_fast + (this.anim.w.fly_boost || 0);
+    const fast = this.anim.w.fly_fast + (this.anim.w.fly_boost || 0) + (this.def.flyClip ? this.anim.w[this.def.flyClip] || 0 : 0); // remapped cruise clip counts as fast flight
     let want;
     if (rd || this.ko) want = 'relaxed';
     else if (this.grabbedBy) want = 'claw';               // clawing at the choking arm
@@ -1027,24 +1060,41 @@ export class Hero {
     const B = A.B, act = this.action, t = this.t;
     const F = _cf.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)), Rt = _cr.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)), U = _cu.set(0, 1, 0);
     const hold = act && act.type === 'tackle' && act.mode && act.mode !== 'drive' && this.grabbing;
-    this.holdW = THREE.MathUtils.clamp((this.holdW || 0) + (hold || (act && act.mode === 'punch' && act.strikeT !== undefined) ? dt * (this.isPlayer === true ? PLAYER_GRAB.settle : 7) : (Hero.debugOld ? -dt * 5 : -dt * 2.5)), 0, 1);
+    this.holdW = THREE.MathUtils.clamp((this.holdW || 0) + (hold || (act && act.mode === 'punch' && act.strikeT !== undefined) || (act && act.mode === 'backhand') ? dt * (this.isPlayer === true ? PLAYER_GRAB.settle : 7) : (Hero.debugOld ? -dt * 5 : -dt * 2.5)), 0, 1);
     const att = Hero.debugOld ? this.holdW : this.holdW * this.holdW * (3 - 2 * this.holdW); // smoothstep: no lurch at either end of the blend
-    const live = hold || (act && act.type === 'tackle' && act.mode === 'punch');
+    const live = hold || (act && act.type === 'tackle' && (act.mode === 'punch' || act.mode === 'backhand'));
     if (att > 0 && !live && this._chokeLast && !Hero.debugOld) { // fading out after the hold / charged punch ends: ease out of the LAST pose,
       const L = this._chokeLast; this.rig.root.updateMatrixWorld(true); // not the default grip (that snapped the arms ~145 deg)
       this.aimBone(B('upper_arm.R'), L.grip, att); this.aimBone(B('forearm.R'), L.grip, att); this.aimBone(B('hand.R'), L.grip, att * 0.8);
       this.aimBone(B('upper_arm.L'), L.up, att); this.aimBone(B('forearm.L'), L.fo, att);
     } else if (att > 0) {
       this.rig.root.updateMatrixWorld(true);
-      const spin = act?.mode === 'spin';
-      // gripping arm (right): extended up and forward at the victim's throat
-      const grip = _c1.copy(F).multiplyScalar(spin ? 0.95 : 0.9).addScaledVector(U, spin ? 0.22 : 0.55).addScaledVector(Rt, 0.04);
+      const spin = act?.mode === 'spin', thrug = this.key === 'villainC', bh = act?.mode === 'backhand';
+      // gripping arm (right): extended up and forward at the victim's throat.
+      // Thrug's hold is a locked-out one-handed throat grab (free arm clearly away from the neck) so he reads stronger.
+      const grip = thrug
+        ? _c1.copy(F).multiplyScalar(spin ? 1.0 : 1.08).addScaledVector(U, spin ? 0.28 : 0.78).addScaledVector(Rt, 0.06)
+        : _c1.copy(F).multiplyScalar(spin ? 0.95 : 0.9).addScaledVector(U, spin ? 0.22 : 0.55).addScaledVector(Rt, 0.04);
       this.aimBone(B('upper_arm.R'), grip, att); this.aimBone(B('forearm.R'), grip, att); this.aimBone(B('hand.R'), grip, att * 0.8);
-      // free arm (left): elbow back, fist cocked by the shoulder; charges further back; then the strike
+      // free arm (left): elbow back, fist cocked by the shoulder; charges further back; then the strike.
+      // Thrug: arm hangs free at his side while he holds, then a horizontal backhand swipe with that free hand.
       const c = act?.charge || 0, s = act?.strikeT !== undefined ? Math.min(1, act.strikeT / 0.09) : 0;
-      const up = _c2.copy(F).multiplyScalar(-0.55 - 0.45 * c).addScaledVector(U, -0.55 + 0.15 * c).addScaledVector(Rt, -0.45);
-      const fo = _c3.copy(F).multiplyScalar(0.45).addScaledVector(U, 0.85).addScaledVector(Rt, 0.12);
-      if (s > 0) { const st = _c4.copy(F).addScaledVector(U, 0.3).addScaledVector(Rt, 0.18).normalize(); up.normalize().lerp(st, s); fo.normalize().lerp(st, s); }
+      let up, fo;
+      if (thrug && bh) {
+        const c = act.charge || 0, hitAt = act.hitAt || 0.12;
+        const s = act.strikeT !== undefined ? Math.min(1, act.strikeT / hitAt) : 0;
+        const wind = _c2.copy(F).multiplyScalar(-0.35 - 0.35 * c).addScaledVector(U, 0.15 + 0.1 * c).addScaledVector(Rt, -0.85 - 0.25 * c);
+        const sw = _c3.copy(F).multiplyScalar(0.55).addScaledVector(U, 0.25).addScaledVector(Rt, 0.85);
+        up = wind.normalize().lerp(sw.clone().normalize(), s);
+        fo = _c4.copy(F).multiplyScalar(-0.1 + 0.8 * s).addScaledVector(U, 0.2).addScaledVector(Rt, -0.7 - 0.2 * c + 1.7 * s).normalize();
+      } else if (thrug) {
+        up = _c2.copy(F).multiplyScalar(-0.05).addScaledVector(U, -0.95).addScaledVector(Rt, -0.65); // hanging free, clearly not on the throat
+        fo = _c3.copy(F).multiplyScalar(0.05).addScaledVector(U, -0.35).addScaledVector(Rt, -0.4);
+      } else {
+        up = _c2.copy(F).multiplyScalar(-0.55 - 0.45 * c).addScaledVector(U, -0.55 + 0.15 * c).addScaledVector(Rt, -0.45);
+        fo = _c3.copy(F).multiplyScalar(0.45).addScaledVector(U, 0.85).addScaledVector(Rt, 0.12);
+        if (s > 0) { const st = _c4.copy(F).addScaledVector(U, 0.3).addScaledVector(Rt, 0.18).normalize(); up.normalize().lerp(st, s); fo.normalize().lerp(st, s); }
+      }
       this.aimBone(B('upper_arm.L'), up, att); this.aimBone(B('forearm.L'), fo, att);
       const L = this._chokeLast || (this._chokeLast = { grip: new THREE.Vector3(), up: new THREE.Vector3(), fo: new THREE.Vector3() });
       L.grip.copy(grip); L.up.copy(up); L.fo.copy(fo);
@@ -1066,6 +1116,89 @@ export class Hero {
       this.aimBone(B('shin.' + side), _c2.set(0, -1, 0).addScaledVector(Fv, -0.08 + (k < 0 ? sw2 : sw) * 0.6).add(out), w);
     }
     this.aimBone(B('neck'), _c2.copy(U).addScaledVector(Fv, -0.35), w * 0.8); // head forced back
+  }
+  // Hook for a later Thrug-only body shape (morph targets and/or per-bone scales) from /workspace/gideon/thrug_body/.
+  // Leave def.bodyMorph / def.bodyBones / Hero.bodyShapeHooks[key] null until that work is dropped in. No mesh reshape here.
+  applyBodyShape() {
+    const hook = (Hero.bodyShapeHooks && Hero.bodyShapeHooks[this.key]) || {};
+    const morphs = this.def.bodyMorph || hook.morphs;
+    const bones = this.def.bodyBones || hook.bones;
+    if (morphs && this.rig?.root) {
+      this.rig.root.traverse(o => {
+        if (!o.morphTargetDictionary || !o.morphTargetInfluences) return;
+        for (const [name, w] of Object.entries(morphs)) {
+          const i = o.morphTargetDictionary[name];
+          if (i != null) o.morphTargetInfluences[i] = w;
+        }
+      });
+    }
+    if (bones && this.anim?.B) {
+      for (const [name, sc] of Object.entries(bones)) {
+        const b = this.anim.B(name); if (!b || sc == null) continue;
+        if (typeof sc === 'number') b.scale.setScalar(sc);
+        else b.scale.set(sc.x ?? 1, sc.y ?? 1, sc.z ?? 1);
+      }
+    }
+  }
+  // Per-character flight pose hook (Villain C): if a dedicated clip (flyClip / fly_flyPose / fly_flyPose_hover|fast)
+  // was dropped onto the mixer, use it in place of Villain A's fly_hover / fly_fast. Otherwise leave A's clips.
+  remapFlyClips(tgt, has) {
+    const tag = this.def.flyPose, prefix = this.def.flyClip;
+    if (!tag && !prefix) return;
+    const hover = (prefix && has(prefix + '_hover') && (prefix + '_hover'))
+      || (prefix && has(prefix) && (this.def.flyClipCruiseOnly ? 'fly_hover' : prefix)) // cruise-only clip: hover stays fly_hover
+      || (tag && has('fly_' + tag + '_hover') && ('fly_' + tag + '_hover'))
+      || (tag && has('fly_' + tag) && ('fly_' + tag));
+    if (!hover) return;
+    const fast = (prefix && has(prefix + '_fast') && (prefix + '_fast'))
+      || (tag && has('fly_' + tag + '_fast') && ('fly_' + tag + '_fast'))
+      || (this.def.flyClipCruiseOnly && prefix && has(prefix) && prefix)
+      || hover;
+    const h = tgt.fly_hover || 0, f = tgt.fly_fast || 0, b = tgt.fly_boost || 0;
+    tgt.fly_hover = 0; tgt.fly_fast = 0;
+    tgt[hover] = (tgt[hover] || 0) + h + (fast === hover ? f : 0);
+    if (fast !== hover) tgt[fast] = (tgt[fast] || 0) + f;
+    const boost = prefix && has(prefix + '_boost') ? prefix + '_boost' : (tag && has('fly_' + tag + '_boost') ? 'fly_' + tag + '_boost' : null);
+    if (b && boost) { tgt.fly_boost = 0; tgt[boost] = (tgt[boost] || 0) + b; }
+  }
+  // Optional per-bone rotation offsets (def.flyBones or Hero.flyPoseHooks[key]) applied after the clip + hands.
+  // Leave flyBones null until the authored pose is dropped in; missing bones are ignored.
+  applyFlyPoseHook() {
+    const bones = this.def.flyBones || Hero.flyPoseHooks?.[this.key];
+    if (!bones || !this.anim?.B) return;
+    for (const [name, rot] of Object.entries(bones)) {
+      const b = this.anim.B(name); if (!b || !rot) continue;
+      if (rot.x) b.rotation.x += rot.x;
+      if (rot.y) b.rotation.y += rot.y;
+      if (rot.z) b.rotation.z += rot.z;
+    }
+  }
+  // Remove this instance from the scene and dispose unique materials / textures / effects.
+  // Shared geometry and textures (the Villain A source C still uses) must be listed in keepGeometry / keepTextures.
+  disposeInstance({ keepGeometry = new Set(), keepTextures = new Set() } = {}) {
+    this.silence?.(); this.setVisible(false); this.parked = true; this.disposed = true;
+    this.action = null; this.anim?.mixer?.stopAllAction?.();
+    const root = this.rig?.root;
+    if (root?.parent) root.parent.remove(root);
+    const seenT = new Set(), seenG = new Set(), seenM = new Set();
+    const TEX = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap', 'lightMap'];
+    root?.traverse(o => {
+      const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
+      for (const m of mats) {
+        if (!m || seenM.has(m)) continue; seenM.add(m);
+        for (const k of TEX) {
+          const t = m[k]; if (!t || seenT.has(t)) continue; seenT.add(t);
+          if (!keepTextures.has(t)) t.dispose();
+        }
+        m.dispose?.();
+      }
+      if (o.geometry && !seenG.has(o.geometry)) {
+        seenG.add(o.geometry);
+        if (!keepGeometry.has(o.geometry)) o.geometry.dispose();
+      }
+    });
+    if (this.jets) for (const j of [...this.jets, ...this.jetCores]) { this.scene.remove(j); j.geometry = j.geometry; }
+    if (this.jetGroup) this.scene.remove(this.jetGroup);
   }
   setQuality(preset) { this.qualityName = preset?.name || 'High'; this.applyLodLevels(); }
   applyLodLevels() {

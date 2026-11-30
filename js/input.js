@@ -45,7 +45,9 @@ export class Input {
       super: k('KeyB') || b(10), // LS click: sonic boom / super speed while flying
       lock: k('KeyT') || b(11) || this.mouseBtn.has(1), // RS click / T / middle mouse: lock on
       cancel: k('KeyE') || b(1),
-      swap: k('Tab') || k('KeyQ') || b(14) || b(15), // D-pad left / right: switch hero
+      swap: k('Tab') || k('KeyQ'), // keyboard debug only; D-pad no longer swaps (pause-menu Character option)
+      menu: k('Escape') || b(9), // Menu / Start / Esc: pause menu
+      du: k('ArrowUp') || b(12), dd: k('ArrowDown') || b(13), dl: k('ArrowLeft') || b(14), dr: k('ArrowRight') || b(15),
       y: k('KeyZ') || b(3), // Y: slow motion toggle (while grabbed: counter)
       any: b(0) || b(9),
       hud: k('KeyH') || b(8),
@@ -53,7 +55,7 @@ export class Input {
       hasPad: !!gp,
     };
     this.mouseDX = this.mouseDY = 0;
-    for (const n of ['jump', 'cancel', 'swap', 'y', 'any', 'hud', 'quality', 'blast', 'tackle', 'punch', 'super', 'lock', 'dodgeL', 'dodgeR', 'lb', 'rb']) { s[n + 'Pressed'] = s[n] && !this.prev[n]; s[n + 'Released'] = !s[n] && this.prev[n]; }
+    for (const n of ['jump', 'cancel', 'swap', 'y', 'any', 'hud', 'quality', 'blast', 'tackle', 'punch', 'super', 'lock', 'dodgeL', 'dodgeR', 'lb', 'rb', 'menu', 'du', 'dd', 'dl', 'dr']) { s[n + 'Pressed'] = s[n] && !this.prev[n]; s[n + 'Released'] = !s[n] && this.prev[n]; }
     this.prev = s; this.state = s; return s;
   }
 }

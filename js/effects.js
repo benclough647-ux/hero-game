@@ -111,28 +111,32 @@ export class Effects {
   shockwave(p, color = 0xffffff, maxR = 25) {
     const m = new THREE.Mesh(this.ringGeo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.6, side: THREE.DoubleSide, depthWrite: false }));
     m.position.copy(p); m.position.y += 0.3; this.scene.add(m); this.rings.push({ m, t: 0, maxR });
+    this.lastShock = { maxR, kind: 'ring' };
   }
   // ring expanding in the plane perpendicular to dir
   shockwaveOriented(p, dir, color = 0xffffff, maxR = 40, dur = 0.6, opacity = 0.75) {
     const m = new THREE.Mesh(this.ringGeo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false }));
     m.position.copy(p); m.quaternion.setFromUnitVectors(UP, dir); this.scene.add(m); this.rings.push({ m, t: 0, maxR, dur, op: opacity });
+    this.lastShock = { maxR, kind: 'oriented' };
   }
   // Sonic boom: vapour cone around the hero, perpendicular shock rings, radial vapour (and fire for Tiger), flash
-  sonicBoom(pos, dir, { fire = false, follow = null } = {}) {
+  sonicBoom(pos, dir, { fire = false, follow = null, scale = 1 } = {}) {
     const d = dir.clone().normalize();
+    const k = scale || 1;
     const mat = new THREE.MeshBasicMaterial({ map: this.vaporTex, color: fire ? 0xff9a58 : 0xffffff, transparent: true, opacity: fire ? 0.7 : 0.85, side: THREE.DoubleSide, depthWrite: false });
     const cone = new THREE.Mesh(this.coneGeo, mat); cone.frustumCulled = false;
     cone.quaternion.setFromUnitVectors(V.set(0, -1, 0), d.clone().negate()); // apex leads, rim trails behind
     cone.position.copy(pos); this.scene.add(cone);
-    this.booms.push({ m: cone, t: 0, dur: 0.75, d, follow, off: 2.2 });
+    this.booms.push({ m: cone, t: 0, dur: 0.75, d, follow, off: 2.2, k });
     if (fire) { const fm = new THREE.MeshBasicMaterial({ map: this.vaporTex, color: new THREE.Color(2.6, 0.75, 0.1), transparent: true, opacity: 0.8, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending });
       const fc = new THREE.Mesh(this.coneGeo, fm); fc.frustumCulled = false; fc.quaternion.copy(cone.quaternion); fc.position.copy(pos); this.scene.add(fc);
       this.booms.push({ m: fc, t: 0, dur: 0.6, d, follow, off: 1.4, k: 0.8 }); }
-    this.shockwaveOriented(pos, d, fire ? 0xffb070 : 0xffffff, 70, 0.7, 0.8);
-    this.shockwaveOriented(P.copy(pos).addScaledVector(d, -6), d, 0xdfe8f0, 40, 0.9, 0.45);
+    this.shockwaveOriented(pos, d, fire ? 0xffb070 : 0xffffff, 70 * k, 0.7, 0.8);
+    this.shockwaveOriented(P.copy(pos).addScaledVector(d, -6 * k), d, 0xdfe8f0, 40 * k, 0.9, 0.45);
+    this.lastBoom = { scale: k, ring: 70 * k, ring2: 40 * k, pushR: 22 * k };
     const u = new THREE.Vector3().crossVectors(d, Math.abs(d.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : UP).normalize(), w = new THREE.Vector3().crossVectors(d, u);
     const c0 = new THREE.Color(0xf4f8ff), c1 = new THREE.Color(0xaab4c0), f0 = new THREE.Color(5, 2.6, 0.6), f1 = new THREE.Color(2.2, 0.3, 0.03);
-    for (let i = 0; i < 160; i++) { const a = Math.random() * Math.PI * 2, s = 35 + Math.random() * 55;
+    for (let i = 0; i < 160; i++) { const a = Math.random() * Math.PI * 2, s = (35 + Math.random() * 55) * k;
       V.copy(u).multiplyScalar(Math.cos(a) * s).addScaledVector(w, Math.sin(a) * s).addScaledVector(d, -Math.random() * 25);
       P.copy(pos).addScaledVector(u, Math.cos(a) * 2).addScaledVector(w, Math.sin(a) * 2);
       this.dust.emit(P, V, 0.5 + Math.random() * 0.6, c0, c1);
@@ -187,8 +191,46 @@ export class Effects {
   crash(p, normal, speed, kind = 'wall') { return this.destruction.crash(p, normal, speed, kind); } // -> impact power (0 = nothing)
   crashShake(pw) { return this.destruction.crashShake(pw); }
   flash(p, color, intensity, dur = 0.25) { this.light.position.copy(p); this.light.color.setHex(color); this.light.intensity = Math.max(this.light.intensity, intensity * 8); this.lightT = dur; this.lightDur = dur; }
+  // Cheap swirling gale (additive particles + a couple of spinning rings). No post-processing. Used by Villain C's tornado punch.
+  // Cheap blood spray + a small ground decal. Xbox-safe: no post-processing, small particle pool.
+  blood(p, dir) {
+    if (!this.bloodPts) {
+      this.bloodPts = new Particles(this.scene, 260, { size: 0.5, opacity: 1, drag: 1.6, additive: false });
+      this.bloodC0 = new THREE.Color(0.75, 0.02, 0.03); this.bloodC1 = new THREE.Color(0.28, 0.0, 0.01);
+      this.bloodV = new THREE.Vector3(); this.bloodP = new THREE.Vector3();
+    }
+    const d = dir && dir.lengthSq() > 1e-6 ? dir.clone().normalize() : new THREE.Vector3(0, 1, 0);
+    for (let i = 0; i < 36; i++) {
+      this.bloodV.copy(d).multiplyScalar(3 + Math.random() * 11);
+      this.bloodV.x += (Math.random() - 0.5) * 8; this.bloodV.y += 2 + Math.random() * 8; this.bloodV.z += (Math.random() - 0.5) * 8;
+      this.bloodPts.emit(p, this.bloodV, 0.3 + Math.random() * 0.35, this.bloodC0, this.bloodC1);
+    }
+    // postage-stamp decal on the nearest "ground" under the hit (reuses the crack decal pool if present)
+    if (this.decals && this.decalI != null) {
+      const m = this.decals[this.decalI % this.decals.length]; this.decalI++;
+      m.position.set(p.x, Math.max(0.02, p.y - 1.2), p.z); m.rotation.x = -Math.PI / 2; m.scale.setScalar(0.7 + Math.random() * 0.5);
+      if (m.material) { m.material.color.setHex(0x5a0000); m.material.opacity = 0.7; m.material.transparent = true; }
+      m.visible = true;
+    }
+    this.lastBlood = { x: p.x, y: p.y, z: p.z };
+  }
+  vortex(center, radius = 16, strength = 1, dt = 1 / 60) {
+    if (!this.gale) this.gale = new Particles(this.scene, 320, { additive: true, size: 0.85, drag: 0.15 });
+    if (!this.galeC0) { this.galeC0 = new THREE.Color(0.75, 0.88, 1.2); this.galeC1 = new THREE.Color(0.25, 0.4, 0.7); this.galeV = new THREE.Vector3(); this.galeP = new THREE.Vector3(); }
+    const n = 10;
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, y = (Math.random() - 0.25) * 5, r = radius * (0.25 + Math.random() * 0.85);
+      this.galeP.set(center.x + Math.cos(a) * r, center.y + y, center.z + Math.sin(a) * r);
+      this.galeV.set(-Math.sin(a), 0.35 + Math.random() * 0.5, Math.cos(a)).multiplyScalar(10 + 10 * strength);
+      this.galeV.x -= Math.cos(a) * 4; this.galeV.z -= Math.sin(a) * 4; // inward suck
+      this.gale.emit(this.galeP, this.galeV, 0.22 + Math.random() * 0.22, this.galeC0, this.galeC1);
+    }
+  }
   update(dt) {
     this.debris.update(dt, -30); this.spark.update(dt, -12); this.destruction.update(dt);
+    if (this.gale) this.gale.update(dt, 2);
+    if (this.bloodPts) this.bloodPts.update(dt, -18);
+
     if (this.lightT > 0) { this.lightT -= dt; if (this.lightT <= 0) this.light.intensity = 0; else this.light.intensity *= Math.exp(-dt * 5 / this.lightDur); }
     this.fire.update(dt, 6); this.dust.update(dt, 0.8);
     this.booms = this.booms.filter(b => { b.t += dt / b.dur; const e = 1 - Math.pow(1 - Math.min(1, b.t), 3), k = b.k || 1;

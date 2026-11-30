@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { PLAYER_GRAB } from './heroes.js';
-import { whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx } from './audio.js';
+import { whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx, sonicBoomSound } from './audio.js';
 // Combat: the player (Tiger or Centurion) vs two computer-controlled villains at once (coordinated: one grab at a time,
 // staggered attacks), player-only beams (Tiger roar blast / Centurion eye beam),
 // tackle-grab that can smash the target into buildings, super punch with ragdoll, momentum-based damage,
@@ -46,6 +46,21 @@ export function chooseVillainAttack(r = Math.random()) {
   if (r < VILLAIN_ATK.grab + VILLAIN_ATK.punch) return 'punch';
   return 'tackle';
 }
+// Villain C tornado punch: RT as the player; a rare 1.2 s telegraphed special as an enemy.
+// Gale pulls the target in (~0.9 s), then the strongest punch in the game (above the face-slam cap of 110).
+export const TORNADO = {
+  telegraph: 1.2, gale: 0.9, dmg: 125, cap: 125, kb: 240, kbUp: 22, shake: 1.2, cd: 8,
+  galeR: 16, pull: 26, hold: 2.3, chance: 0.08, playerWind: 0.18,
+};
+export function maxAttackDamage() { return TORNADO.dmg; }
+// Enemy Villain C: 50% chance to recover mid-knockback (seeded via recoverRng for tests).
+export const C_RECOVER = { chance: 0.5, after: 0.28 };
+// Player finisher (all playable heroes): when a punch / finishing counter would kill the target, or they are at
+// or under 10% HP, the punch impales them through the torso (cheap blood), then the body is peeled off the fist and tossed.
+// Villain C's leg-grab spin-launch counter is exempt and stays a launch.
+export const FINISHER = { hpFrac: 0.10, impale: 0.45, toss: 0.55, tossSpeed: 95, tossUp: 0.38 };
+// Thrug (villain 3): while he holds a one-handed throat grab, punch is a free-hand backhand that releases the grab at high momentum.
+export const BACKHAND = { dur: 0.28, hitAt: 0.12, up: 0.08, boomScale: 2.4 };
 // punch dash: very fast lunge over a short distance, then the strike lands
 // tackle homing (the lunge that turns into the choke grab): locked = strong steering, unlocked = aim-assist steering when the
 // rival is roughly in front; both lead a moving target. Player catch radius is larger than the AI's (swept test, metres).
@@ -60,7 +75,9 @@ export const ROAR = { charge: 0.24, min: 0.4, max: 1.8, dps: 24, range: 140, r0:
 // grab counter (player only, Y while held in the rival's choke grab): Centurion double-foot kick / Tiger arm-grab overhead slam
 export const COUNTER = { invuln: 0.9,
   kick: { dur: 0.9, hitAt: 0.25, flipAt: 0.32, flipDur: 0.55, dmg: 38, speed: 230, up: 0.22, push: 22 },
-  slam: { dur: 0.95, gripT: 0.12, liftT: 0.33, slamAt: 0.42, dmg: 24, down: 150, fwd: 8, radius: 1.25 } };
+  slam: { dur: 0.95, gripT: 0.12, liftT: 0.33, slamAt: 0.42, dmg: 24, down: 150, fwd: 8, radius: 1.25 },
+  // Villain C (player): grabs the enemy's wrists and headbutts them. Knockback / momentum matches the kick counter.
+  headbutt: { dur: 0.85, gripT: 0.08, hitAt: 0.32, dmg: 38, speed: 230, up: 0.22, push: 18, hold: 1.15 } };
 // X punch = lock-on lunge "Superman punch": dash at the rival (nearest in front within assist range/cone even without lock-on;
 // locked on = range up to max and perfect homing, unlocked = softer steering), lead a moving target, end in a heavy punch.
 // Range is capped (no teleport): a target beyond max gets a max-length lunge toward it. Lunges over superMin m use the
@@ -75,7 +92,9 @@ export const PURSUIT = { bonus: 1.1, fleeMin: 15, fleeDot: 0.45, lead: 1.1, lead
 export const LEG = { cd: 10, range: 4.2, passRange: 6.5, passSpeed: 25, chance: 0.3, passChance: 0.6, dodgeChance: 0.55,
   window: 1.5, throwAt: 1.55, dur: 1.75, spinMax: 12, spinUp: 1.1, armR: 0.95, armH: 1.25, leg: 0.95,
   throwSpeed: 150, throwUp: 0.3, throwDmg: 26,
-  counter: { dur: 0.6, hitAt: 0.3, dmg: 30, speed: 140, up: 0.25, flipDur: 0.5 } };
+  counter: { dur: 0.6, hitAt: 0.3, dmg: 30, speed: 140, up: 0.25, flipDur: 0.5 },
+  // Villain C (player) breaks a leg grab by spinning super fast and launching the grabber (usual counter momentum).
+  spinout: { dur: 0.8, hitAt: 0.42, dmg: 30, speed: 140, up: 0.25, rate: 22 } };
 const mom = (speed, h) => speed * (0.6 + 0.4 * (h?.def?.mass ?? 1)); // impact momentum (heavier heroes hit the scenery harder)
 
 // screen-facing lock-on reticle: spinning outer brackets + inward chevrons, drawn on top of everything
@@ -179,7 +198,7 @@ export class Combat {
     this.cGold0 = new THREE.Color(7, 6, 3.5); this.cGold1 = new THREE.Color(2.5, 1.6, 0.4);
     this.lockOn = false; this.lockLostT = 0; this.lockPop = 0; this.reticle = makeReticle(); scene.add(this.reticle);
     // faint yellow attack telegraph (glow on the villain; HUD draws a soft screen-edge tint). Xbox-safe: no post-processing.
-    this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK;
+    this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND;
   }
   chooseAttack(r) { return chooseVillainAttack(r); }
 
@@ -357,7 +376,7 @@ export class Combat {
     h.aim.copy(aim).normalize(); h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
     h.cd[move] = MOVES[move].cd;
     if (move === 'blast' && (h.def.style === 'clean' || h.def.style === 'fire')) { Object.assign(h.action, { beam: true, dur: 99, onT: 0, hitT: 0, dmgAcc: 0 }); h.cd.blast = 0; }
-    const villainAtk = h !== this.player && !!h.def.villain && (kind === 'punch' || kind === 'grab' || kind === 'tackle');
+    const villainAtk = h !== this.player && !!h.def.villain && !h.playable && (kind === 'punch' || kind === 'grab' || kind === 'tackle');
     if (villainAtk) {
       // 1.2 s world-time wind-up: warning on now, the lunge / charge starts later so the hit lands at impactAt
       const act = h.action; act.warn = true; act.telegraph = VILLAIN_ATK.telegraph; act.telegraphDur = VILLAIN_ATK.telegraph;
@@ -407,7 +426,7 @@ export class Combat {
     if (ds.left <= 0 || ds.t > D.maxT || blocked) this.endDash(a, act);
   }
   endDash(a, act) {
-    if (!act.dash) return; act.dash = null;
+    if (!act || !act.dash) return; act.dash = null;
     const keep = a.state === 'ground' ? 8 : 18; const v = a.vel.length(); if (v > keep) a.vel.multiplyScalar(keep / v);
   }
   // 1.2 s wind-up: face / home on the player's current position, then launch so the hit lands at impactAt
@@ -472,7 +491,7 @@ export class Combat {
     amount = Math.round(clamp(amount, 1, extra.cap ?? 60));
     target.hp = Math.max(0, target.hp - amount); target.lastHitT = this.t; this.lastCombat = this.t;
     this.stats.hits.push({ t: this.t, kind, amount, target: target.key, attacker: attacker?.key, ...extra });
-    if (target.hp <= 0) this.knockOut(target);
+    if (target.hp <= 0) this.knockOut(target, extra);
     return amount;
   }
   // knockback goes exactly along `dir` (plus an optional explicit `up`, 0 by default): no forced lift, so a hit aimed down
@@ -497,12 +516,14 @@ export class Combat {
     axis.x += (Math.random() - 0.5) * 0.6; axis.y += (Math.random() - 0.5) * 0.8; axis.normalize();
     // tumble rate follows the hit: harder hits spin you end over end faster
     const sp = Math.min(16, Math.max(spin, h.vel.length() * 0.12));
+    h._recoverRoll = null; h._recoverT = 0; h._recoverTried = false;
     h.ragdoll = { q, av: axis.multiplyScalar(sp + Math.random() * 3), t: 0, rest: 0, getUp: 0, flail: 1, bounces: 0, floor: 0 };
     h.state = 'air';
     if (h.pos.y < 0.05) h.pos.y = 0.05;
   }
-  knockOut(h) {
+  knockOut(h, extra = {}) {
     h.ko = true; h.koT = 0;
+    if (extra.finisher) { this.hud?.say(`${h.def.name} is down!`); return; } // posed on the fist until the toss
     if (!h.ragdoll) { h.vel.y = Math.max(h.vel.y, 8); this.startRagdoll(h, 7); }
     this.hud?.say(`${h.def.name} is down!`);
   }
@@ -544,6 +565,7 @@ export class Combat {
     this.player = player; this.pInp = inp; this.camFwd = camFwd;
     this.dodgeStep(dt, player);
     const all = [player, ...enemies];
+    if (this.ally && this.ally !== player && !this.ally.disposed && !all.includes(this.ally)) all.push(this.ally);
     // recovery backflip: double-tap jump while tumbling (player only, never the AI)
     if (inp && inp.jumpPressed && player.ragdoll && !player.ko && !player.grabbedBy) {
       const rd = player.ragdoll;
@@ -555,6 +577,7 @@ export class Combat {
       if (h.invulnT > 0) h.invulnT = Math.max(0, h.invulnT - hdt);
       // the punch wind-up holds while the dash is still closing the gap, so the fist lands on arrival
       if (h.action) { if (!(h.action.dash && h.action.t >= 0.08)) h.action.t += hdt; }
+      this.maybeMidKnockRecover(h, hdt);
     }
     // grab counter: Y while a villain holds you (player only: the AI never counters)
     if (inp && inp.yPressed && this.canCounter(player)) { if (player.legGrabbedBy) this.legCounter(player, player.legGrabbedBy); else this.counter(player, player.grabbedBy); }
@@ -563,7 +586,10 @@ export class Combat {
     if (inp && !player.ko && enemy) {
       const fwd = camFwd.clone(), lock = this.lockTarget();
       const toE = () => this.chest(enemy, V()).sub(this.chest(player, V())).normalize();
-      if (inp.blastPressed) this.start(player, 'blast', lock ? toE() : this.aimAt(player, enemy, fwd, 0.8), enemy);
+      if (inp.blastPressed) {
+        if (player.def.tornado) this.startTornado(player, lock || enemy);
+        else this.start(player, 'blast', lock ? toE() : this.aimAt(player, enemy, fwd, 0.8), enemy);
+      }
       else if (inp.punchPressed) {
         if (lock) this.start(player, 'punch', toE(), enemy);
         else { // aim assist: lunge at the villain if roughly in front and in range, with softer steering than lock-on
@@ -578,10 +604,14 @@ export class Combat {
         }
       }
     }
+    if (inp && !player.ko && !enemy && inp.blastPressed && player.def.tornado) this.startTornado(player, this.ally && this.ally !== player ? null : null);
     // the player's move resolves against its target, or (untargeted) the nearest villain; each villain only fights the player
     this.ramCheck(dt, player, enemies);
-    setWorldSfx(false); if (player.action) this.actionStep(dt, player, this.foeFor(player));
-    setWorldSfx(true); for (const e of enemies) this.actionStep(wdt, e, player);
+    setWorldSfx(false); if (player.action) this.actionStep(dt, player, this.foeFor(player) || this.ally);
+    setWorldSfx(true); for (const e of enemies) this.actionStep(wdt, e, this.prey(e, wdt) || player);
+    if (this.ally && this.ally !== player && !this.ally.disposed && !this.ally.parked && !this.ally.ko) {
+      setWorldSfx(true); if (this.ally.action) this.actionStep(wdt, this.ally, this.foeFor(this.ally) || this.alive()[0]);
+    }
     this.updateProjectiles(wdt, all);
     setWorldSfx(false);
     const odt = o => o && o !== player ? wdt : dt; // beams run on their owner's clock
@@ -606,7 +636,9 @@ export class Combat {
   }
   actionStep(dt, a, b) {
     const act = a.action; if (!act) return;
-    if (act.type === 'counter') { if (act.style === 'curl') this.legCounterStep(dt, a, act); else this.counterStep(dt, a, b, act); return; }
+    if (act.type === 'finisher') { this.finisherStep(dt, a); return; }
+    if (act.type === 'tornado') { this.tornadoStep(dt, a, b); return; }
+    if (act.type === 'counter') { if (act.style === 'curl') this.legCounterStep(dt, a, act); else if (act.style === 'spinout') this.spinoutStep(dt, a, act); else this.counterStep(dt, a, b, act); return; }
     if (act.type === 'leggrab') { if (act.t >= act.dur) { a.action = null; a.legGrabbing = null; } return; }
     const m = MOVES[act.type] || MOVES.punch;
     if (act.pending || act.telegraph > 0) { this.telegraphStep(dt, a, act); if (act.pending || act.telegraph > 0) return; }
@@ -744,6 +776,7 @@ export class Combat {
     if (b.ragdoll) { b.ragBlend = { q: b.rig.body.quaternion.clone(), y: b.rig.body.position.y, t: 0, dur: 0.25 }; b.flip = null; b.landT = 0;
       this.stats.hits.push({ t: this.t, kind: 'ragdollGrab', amount: 0, target: b.key, attacker: a.key }); }
     act.mode = 'hold'; act.holdT = 0; b.endSuper?.(); a.endSuper?.(); b.ragdoll = null;
+    if (a.key === 'villainC') { act.oneHand = true; act.throat = true; } // Thrug: one-handed throat grab (enemy and playable)
     a.vel.multiplyScalar(0.25);
     if (a !== this.player) { const B = this.brainOf(a); B.chokeT = 1 + Math.random() * 2; B.chokeOpt = ['punch', 'spin', 'drive'][Math.floor(Math.random() * 3)]; B.chokeCharge = 0.45 + Math.random() * 0.55; }
     this.shakeNear(a.pos, 0.3 + rel / 400); this.fx.flash(this.chest(b, t2), a.def.style === 'fire' ? 0xff7020 : 0xfff0c0, 30, 0.2);
@@ -782,14 +815,20 @@ export class Combat {
   // ---- choke hold options (player: X charged punch / B spin throw / LS forward drive; AI picks after 1-3 s) ----
   chokeStep(dt, a, b) {
     const act = a.action, isP = a === this.player, inp = isP ? this.pInp : null, B = isP ? null : this.brainOf(a);
-    act.holdT += dt;
+    // Enemy Villain C's grab (choke holds, charged punches, spins, face slams) runs 3x faster than A/B.
+    const grabMul = (a.def.tornado && !a.playable && !isP) ? (a.def.grabSpeed || 3) : 1;
+    const gdt = dt * grabMul; act.grabMul = grabMul;
+    act.holdT += gdt;
     const F = V(Math.sin(a.yaw), 0, Math.cos(a.yaw));
     if (act.mode === 'hold') {
       let pick = null;
       if (isP && inp) { if (inp.jumpPressed) pick = 'slam'; else if (inp.punchPressed) pick = 'punch'; else if (inp.cancelPressed) pick = 'spin'; else if (inp.moveY > CHOKE.driveStick) pick = 'drive'; }
       else if (!isP && act.holdT > B.chokeT) pick = B.chokeOpt;
       if (pick === 'slam') { this.startFaceSlam(a, b, act); return; }
-      if (pick === 'punch') { act.mode = 'punch'; act.charge = 0; }
+      if (pick === 'punch') {
+        if (a.key === 'villainC') { act.mode = 'backhand'; act.bhT = 0; act.charge = 0; act.hitAt = BACKHAND.hitAt; act.struck = false; act.strikeT = undefined; return; }
+        act.mode = 'punch'; act.charge = 0;
+      }
       else if (pick === 'spin') { act.mode = 'spin'; act.spinT = 0; act.spinRate = 0; }
       else if (pick === 'drive') {
         // rocket forward carrying the victim: the existing carry / building-smash system takes over
@@ -806,11 +845,12 @@ export class Combat {
       if (!pick && act.holdT >= CHOKE.hold) { this.breakFree(a, b); return; }
       return;
     }
-    if (act.mode === 'slam') { this.faceSlamStep(dt, a, b, act); return; }
+    if (act.mode === 'backhand') { this.backhandStep(gdt, a, b, act); return; }
+    if (act.mode === 'slam') { this.faceSlamStep(gdt, a, b, act); return; }
     if (act.mode === 'punch') {
       const fire = a.def.style === 'fire';
       if (act.strikeT === undefined) {
-        act.charge = Math.min(1, act.charge + dt / CHOKE.chargeT);
+        act.charge = Math.min(1, act.charge + gdt / CHOKE.chargeT);
         const hand = this.fistL(a, t1);
         for (let i = 0; i < 4 + act.charge * 14; i++) (fire ? this.fx.fire : this.fx.spark).emit(hand, t4.set((Math.random() - .5) * 3, (fire ? 2 : 0) + (Math.random() - .5) * 3, (Math.random() - .5) * 3).multiplyScalar(0.5 + act.charge), 0.15 + Math.random() * 0.2, fire ? this.cFire0 : this.cGold0, fire ? this.cFire1 : this.cGold1);
         if (this.fx.lightT <= 0.05) { this.fx.light.position.copy(hand); this.fx.light.color.setHex(fire ? 0xff6a20 : 0xfff0c0); this.fx.light.intensity = 80 + 500 * act.charge; this.fx.lightT = 0.06; this.fx.lightDur = 0.06; }
@@ -818,7 +858,7 @@ export class Combat {
         if (release) act.strikeT = 0;
         return;
       }
-      act.strikeT += dt;
+      act.strikeT += gdt;
       if (!act.struck && act.strikeT >= 0.08) { // the fist lands: huge knockback into a ragdoll
         act.struck = true; const c = act.charge;
         const dir = (isP ? this.camFwd.clone() : F.clone()).normalize(); if (Math.abs(dir.y) < 0.12) { dir.y = 0; dir.normalize(); } // straight along the punch (no lift)
@@ -836,7 +876,7 @@ export class Combat {
       return;
     }
     if (act.mode === 'spin') {
-      act.spinT += dt; const u = act.spinT / CHOKE.spinT;
+      act.spinT += gdt; const u = act.spinT / CHOKE.spinT;
       const total = Math.PI * 2 * CHOKE.spinTurns; // angular speed ramps up then holds (integrated in Hero.update)
       act.spinRate = total / CHOKE.spinT * 1.6 * Math.min(1, u * 2.2);
       if (Math.random() < 0.6) this.burst(this.chest(b, V()), a, 3, 4);
@@ -851,6 +891,51 @@ export class Combat {
         whooshSound(a.def.style === 'fire');
       }
     }
+  }
+  // Thrug's free-hand backhand: same hold-to-charge input and 12+33c / 80+180c scaling as the other
+  // heroes' charged punch. Releases the throat grab into a high-momentum ragdoll. A full charge (c = 1)
+  // fires a large sonic boom, bigger than the standard (scale 1) boom.
+  backhandStep(dt, a, b, act) {
+    const BH = BACKHAND, isP = a === this.player, inp = isP ? this.pInp : null, B = isP ? null : this.brainOf(a);
+    const F = V(Math.sin(a.yaw), 0, Math.cos(a.yaw));
+    if (act.strikeT === undefined) {
+      act.charge = Math.min(1, (act.charge || 0) + dt / CHOKE.chargeT);
+      const hand = this.fistL(a, t1);
+      for (let i = 0; i < 4 + act.charge * 14; i++) this.fx.spark.emit(hand, t4.set((Math.random() - .5) * 3, (Math.random() - .5) * 3, (Math.random() - .5) * 3).multiplyScalar(0.5 + act.charge), 0.15 + Math.random() * 0.2, this.cGold0, this.cGold1);
+      if (this.fx.lightT <= 0.05) { this.fx.light.position.copy(hand); this.fx.light.color.setHex(0xfff0c0); this.fx.light.intensity = 80 + 500 * act.charge; this.fx.lightT = 0.06; this.fx.lightDur = 0.06; }
+      const release = isP ? (!inp || !inp.punch || act.charge >= 1) : act.charge >= (B?.chokeCharge ?? 1);
+      if (release) { act.strikeT = 0; act.hitAt = BH.hitAt; }
+      return;
+    }
+    act.strikeT += dt;
+    if (!act.struck && act.strikeT >= BH.hitAt) {
+      act.struck = true;
+      const c = act.charge || 0;
+      const dir = (isP && this.camFwd ? this.camFwd.clone() : F.clone());
+      if (Math.abs(dir.y) < 0.12) { dir.y = 0; dir.normalize(); }
+      dir.y += BH.up; dir.normalize();
+      const dmgAmt = 12 + 33 * c, spd = 80 + 180 * c;
+      const hp = this.chest(b, V());
+      if (this.wouldFinish(a, b, dmgAmt)) { this.startFinisher(a, b, dmgAmt, 'backhand'); return; }
+      this.releaseGrab(a); act.t = act.dur - 0.18;
+      const dmg = this.damage(b, dmgAmt, a, 'backhand', { charge: +c.toFixed(2), speed: spd });
+      this.punchSfx(0.5 + 0.5 * c, a, b);
+      b.vel.copy(dir).multiplyScalar(spd / (b.def.mass || 1)); this.startRagdoll(b, 15);
+      this.fx.shockwaveOriented?.(hp, dir, 0xfff2c8, 18 + 45 * c, 0.6, 0.85);
+      this.fx.shockwave(hp.clone().setY(Math.max(0, hp.y - 1)), 0xe8e2d0, 15 + 30 * c);
+      this.burst(hp, a, 80 + 120 * c, 20 + 20 * c); this.shakeNear(hp, 0.6 + 0.6 * c);
+      if (c >= 0.995) {
+        const k = BH.boomScale;
+        this.fx.sonicBoom?.(hp, dir, { fire: false, scale: k });
+        sonicBoomSound?.(false);
+        this.lastBackhandBoom = { scale: k, ring: 70 * k, ring2: 40 * k, full: true, attacker: a.key };
+      } else {
+        this.lastBackhandBoom = { scale: 0, ring: 18 + 45 * c, full: false, attacker: a.key };
+      }
+      if (isP) a.fovKick = (a.fovKick || 0) + 6 + 10 * c;
+      this.stats.hits.push({ t: this.t, kind: 'backhand', amount: dmg, target: b.key, attacker: a.key, speed: +spd.toFixed(1), charge: +c.toFixed(2) });
+    }
+    if (act.strikeT >= BH.dur) { if (a.grabbing === b) this.releaseGrab(a); if (a.action === act) a.action = null; }
   }
   // ---- choke option A: super-fast face-first slam into the ground ----
   startFaceSlam(a, b, act) {
@@ -991,7 +1076,16 @@ export class Combat {
     const p = this.chest(v, V()); this.burst(p, a, 40, 10); this.fx.shockwaveOriented?.(p, dir, 0xfff0d8, 18, 0.45, 0.6); this.shakeNear(p, 0.5);
     whooshSound(a.def.style === 'fire');
   }
-  legCounter(v, a) { // Y in time: curl the legs + torso up toward the grabber, then punch them off
+  legCounter(v, a) { // Y in time: curl-up punch, or Villain C's super-fast spin launch
+    if (v.def.tornado) {
+      v.action = { type: 'counter', style: 'spinout', t: 0, dur: LEG.spinout.dur, done: false, target: a, yaw0: v.yaw };
+      v.invulnT = Math.max(v.invulnT, LEG.spinout.hitAt + 0.6);
+      this.fx.flash(this.chest(v, V()), 0xfff0c0, 30, 0.15);
+      this.hud?.say('COUNTER! Spin break');
+      this.stats.hits.push({ t: this.t, kind: 'counter', amount: 0, target: a.key, attacker: v.key, style: 'spinout' });
+      whooshSound(false);
+      return;
+    }
     v.action = { type: 'counter', style: 'curl', clip: 'leg_counter_curl_punch', t: 0, dur: LEG.counter.dur, done: false, target: a };
     v.invulnT = Math.max(v.invulnT, LEG.counter.hitAt + 0.6);
     this.fx.flash(this.chest(v, V()), v.def.style === 'fire' ? 0xff7020 : 0xfff0c0, 30, 0.15);
@@ -1016,8 +1110,37 @@ export class Combat {
     }
     if (act.t >= act.dur) v.action = null;
   }
+  // Villain C: spin super fast while the grabber is still on his leg, then launch them (usual counter momentum).
+  spinoutStep(dt, v, act) {
+    const C = LEG.spinout, a = act.target;
+    v.yaw += C.rate * dt; v.aim.set(Math.sin(v.yaw), 0, Math.cos(v.yaw));
+    if (a && a.legGrabbing === v && !act.done) {
+      // keep the grabber attached at the ankle as we whirl
+      const k = v.def.height / 1.83, R = V(Math.sin(v.yaw), 0, Math.cos(v.yaw));
+      const hold = this.chest(v, t1).addScaledVector(R, 1.1 * k);
+      a.pos.copy(hold); a.pos.y = v.pos.y + 0.3; a.vel.set(-R.z, 0, R.x).multiplyScalar(C.rate * 1.1); a.yaw = v.yaw; a.state = 'air';
+    }
+    if (!act.done && act.t >= C.hitAt) {
+      act.done = true;
+      if (a) {
+        if (a.legGrabbing === v) { a.legGrabbing = null; a.action = null; }
+        v.legGrabbedBy = null; v.legAlpha = undefined;
+        const tang = V(-Math.sin(v.yaw + Math.PI / 2), 0, -Math.cos(v.yaw + Math.PI / 2));
+        const dir = tang.clone(); dir.y = C.up; dir.normalize();
+        const hp = this.chest(a, V());
+        this.damage(a, C.dmg, v, 'counterSpin', { speed: C.speed }); this.punchSfx(1, v, a);
+        a.vel.copy(dir).multiplyScalar(C.speed / a.def.mass); this.startRagdoll(a, 14);
+        this.fx.shockwaveOriented?.(hp, dir, 0xe8f0ff, 32, 0.5, 0.85);
+        this.fx.flash(hp, 0xfff0c0, 160, 0.35); this.burst(hp, v, 120, 24); this.shakeNear(hp, 0.85);
+        if (v === this.player) v.fovKick = (v.fovKick || 0) + 10;
+      }
+      v.state = 'air'; v.vel.y = Math.max(v.vel.y, 8);
+      whooshSound(false);
+    }
+    if (act.t >= act.dur) v.action = null;
+  }
   counter(v, att) {
-    const style = v.def.style === 'fire' ? 'slam' : 'kick', C = COUNTER[style];
+    const style = v.def.tornado ? 'headbutt' : (v.def.style === 'fire' ? 'slam' : 'kick'), C = COUNTER[style];
     const F = V(Math.sin(att.yaw), 0, Math.cos(att.yaw)); // attacker's forward = from the attacker toward the victim
     this.releaseGrab(att); att.action = null; att.knockT = 0; att.charge = 0;
     v.grabbedBy = null; v.ragdoll = null; v.knockT = 0; v.flip = null;
@@ -1027,7 +1150,7 @@ export class Combat {
     v.invulnT = COUNTER.invuln;
     att.slammedBy = v; att.vel.set(0, 0, 0); att.state = 'air'; // the grabber is pinned (wrists caught / knees coming up) until the counter lands
     this.fx.flash(this.chest(v, V()), v.def.style === 'fire' ? 0xff7020 : 0xfff0c0, 40, 0.2); this.burst(this.chest(v, V()), v, 30, 8);
-    this.hud?.say(style === 'kick' ? 'COUNTER! Double kick' : 'COUNTER! Slam');
+    this.hud?.say(style === 'kick' ? 'COUNTER! Double kick' : style === 'headbutt' ? 'COUNTER! Headbutt' : 'COUNTER! Slam');
     this.stats.hits.push({ t: this.t, kind: 'counter', amount: 0, target: att.key, attacker: v.key, style });
     whooshSound(v.def.style === 'fire');
   }
@@ -1039,6 +1162,7 @@ export class Combat {
         act.done = true; tgt.slammedBy = null;
         const dir = F.clone(); dir.y += C.up; dir.normalize();
         const hp = this.chest(tgt, V()).addScaledVector(F, -0.3);
+        if (this.wouldFinish(a, tgt, C.dmg)) { this.startFinisher(a, tgt, C.dmg, 'counterKick'); return; }
         this.damage(tgt, C.dmg, a, 'counterKick', { speed: C.speed }); this.punchSfx(1, a, tgt);
         tgt.vel.copy(dir).multiplyScalar(C.speed / tgt.def.mass); this.startRagdoll(tgt, 13);
         this.fx.shockwaveOriented?.(hp, dir, 0xfff2c8, 34, 0.55, 0.85);
@@ -1050,10 +1174,34 @@ export class Combat {
         whooshSound(false);
       }
       if (act.done && !act.flipped && act.t >= C.flipAt) { act.flipped = true; a.flip = { t: 0, dur: C.flipDur, q0: new THREE.Quaternion() }; }
+    } else if (act.style === 'headbutt') {
+      // hold the grabber by the wrists in front, then drive a headbutt
+      if (tgt.slammedBy === a && act.t < C.hitAt) {
+        const k = a.def.height / 1.83, hold = C.hold * k;
+        const u = clamp(act.t / C.hitAt, 0, 1);
+        tgt.pos.copy(a.pos).addScaledVector(F, hold); tgt.pos.y = a.pos.y + 1.15 * k;
+        tgt.vel.set(0, 0, 0); tgt.yaw = a.yaw + Math.PI; tgt.state = 'air'; tgt.knockT = 0.2;
+        a.rig.body.rotation.x = -0.15 + 0.55 * u * u; // rear back, then snap forward at impact
+      }
+      if (!act.done && act.t >= C.hitAt) {
+        act.done = true; tgt.slammedBy = null; a.rig.body.rotation.x = 0.55;
+        const dir = F.clone(); dir.y += C.up; dir.normalize();
+        const hp = this.chest(tgt, V());
+        if (this.wouldFinish(a, tgt, C.dmg)) { this.startFinisher(a, tgt, C.dmg, 'counterHeadbutt'); return; }
+        this.damage(tgt, C.dmg, a, 'counterHeadbutt', { speed: C.speed }); this.punchSfx(1, a, tgt);
+        tgt.vel.copy(dir).multiplyScalar(C.speed / tgt.def.mass); this.startRagdoll(tgt, 13);
+        this.fx.shockwaveOriented?.(hp, dir, 0xfff2c8, 34, 0.55, 0.85);
+        this.fx.shockwave(hp.clone().setY(Math.max(0, hp.y - 1)), 0xe8e2d0, 26);
+        this.fx.flash(hp, 0xfff0c0, 170, 0.4); this.burst(hp, a, 140, 28); this.shakeNear(hp, 0.9);
+        a.vel.copy(F).multiplyScalar(-C.push); a.vel.y = 8;
+        if (a === this.player) a.fovKick = (a.fovKick || 0) + 12;
+        whooshSound(false);
+      }
     } else {
       if (!act.done && act.t >= C.slamAt && tgt.slammedBy === a) { // hurl them straight down into the ground in front
         act.done = true; tgt.slammedBy = null; tgt.slamPitch = 0;
         const hp = this.chest(tgt, V());
+        if (this.wouldFinish(a, tgt, C.dmg)) { this.startFinisher(a, tgt, C.dmg, 'counterSlam'); return; }
         this.damage(tgt, C.dmg, a, 'counterSlam', { speed: C.down }); this.punchSfx(0.9, a, tgt);
         tgt.vel.copy(F).multiplyScalar(C.fwd); tgt.vel.y = -C.down / tgt.def.mass; this.startRagdoll(tgt, 9);
         tgt.ragdoll.slam = true;
@@ -1068,7 +1216,7 @@ export class Combat {
   // Tiger's slam: the grabber is held by the wrists and swung from in front of Tiger up over his head
   slamCarry(a, v) {
     const act = a.action; if (!act || act.type !== 'counter') { v.slammedBy = null; return; }
-    if (act.style === 'kick') { v.vel.set(0, 0, 0); v.state = 'air'; v.knockT = 0.2; v.action = null; v.yaw = a.yaw + Math.PI; return; } // stunned in place as the knees come up
+    if (act.style === 'kick' || act.style === 'headbutt') { v.vel.set(0, 0, 0); v.state = 'air'; v.knockT = 0.2; v.action = null; v.yaw = a.yaw + Math.PI; return; } // stunned in place / held by the wrists
     const C = COUNTER.slam, F = V(Math.sin(a.yaw), 0, Math.cos(a.yaw)), U = V(0, 1, 0);
     // arc angle: 0 = in front at chest height, ~1.6 = straight overhead; then whipped back down to the front (-0.55 = near the ground)
     const u = clamp((act.t - C.gripT) / (C.liftT - C.gripT), 0, 1), e = u * u * (3 - 2 * u);
@@ -1097,6 +1245,22 @@ export class Combat {
     return best ? best.d : V(Math.sin(a.yaw), 0, Math.cos(a.yaw));
   }
   // ---- recovery backflip (player only): double-tap A while tumbling ----
+  // Enemy Villain C only: 50% chance to cut a knockback/ragdoll short, right himself and re-engage.
+  // recoverRng can be replaced in tests for a seeded roll (0..1, recover if < chance).
+  maybeMidKnockRecover(h, dt) {
+    if (!h || h.ko || h === this.player || h.playable || !h.def.tornado) return;
+    if (h.grabbedBy || h.legGrabbedBy || h.slammedBy || h.finishedBy) return;
+    const rd = h.ragdoll, knocking = h.knockT > 0;
+    if (!rd && !knocking) { h._recoverRoll = null; return; }
+    if (h._recoverRoll == null) h._recoverRoll = (this.recoverRng || Math.random)();
+    h._recoverT = (h._recoverT || 0) + dt;
+    if (h._recoverTried || h._recoverT < C_RECOVER.after) return;
+    h._recoverTried = true;
+    if (h._recoverRoll >= C_RECOVER.chance) return;
+    if (rd) this.recover(h);
+    else { h.knockT = 0; h.vel.multiplyScalar(0.15); h.vel.y = Math.max(h.vel.y, 6); h.state = 'fly'; h.rig.body.rotation.set(0, 0, 0); }
+    this.stats.hits.push({ t: this.t, kind: 'midRecover', amount: 0, target: h.key, roll: +h._recoverRoll.toFixed(3) });
+  }
   recover(h) {
     const rd = h.ragdoll; if (!rd) return false;
     const q0 = rd.q.clone(); h.ragdoll = null; h.knockT = 0;
@@ -1129,6 +1293,59 @@ export class Combat {
     dir.normalize(); if (Math.abs(dir.y) < 0.12) { dir.y = 0; dir.normalize(); }
     return dir.clone();
   }
+  // Player finisher: punch (or a finishing counter except Villain C's spin-launch) vs a target at <= 10% HP, or a hit that would kill them.
+  wouldFinish(a, b, dmg) {
+    if (!a || !b || a !== this.player || b.ko || b.disposed || b.playable) return false;
+    const need = Math.max(1, dmg);
+    return b.hp <= b.maxHp * FINISHER.hpFrac || need >= b.hp;
+  }
+  startFinisher(a, b, dmg, kind = 'punch') {
+    if (!b || b.finishedBy) return false;
+    if (a.action && a.action.type !== 'counter' && a.action.type !== 'punch' && a.action.type !== 'finisher') a.action = null;
+    this.endDash(a, a.action);
+    a.action = { type: 'finisher', t: 0, dur: FINISHER.impale + FINISHER.toss, target: b, phase: 'impale', dmg, kind, peeled: false };
+    b.finishedBy = a; b.action = null; b.ragdoll = null; b.knockT = 0; b.vel.set(0, 0, 0); b.flip = null;
+    if (b.grabbedBy) this.releaseGrab(b.grabbedBy); if (a.grabbing) this.releaseGrab(a);
+    const fist = this.handPos(a, t1), aim = a.aim.clone().normalize();
+    this.damage(b, Math.max(b.hp, dmg || 1), a, 'finisherImpale', { cap: Math.max(b.hp, 200), finisher: true });
+    this.fx.blood?.(fist.clone().addScaledVector(aim, 0.45), aim);
+    this.shakeNear(fist, 0.7); if (a.isPlayer) a.fovKick = (a.fovKick || 0) + 8;
+    this.hud?.say('FINISHER!');
+    this.stats.hits.push({ t: this.t, kind: 'finisherImpale', amount: dmg || 0, target: b.key, attacker: a.key, by: kind });
+    this.lastCombat = this.t;
+    whooshSound(a.def.style === 'fire');
+    return true;
+  }
+  finisherStep(dt, a) {
+    const act = a.action, b = act.target, F = FINISHER;
+    const fist = this.handPos(a, t1);
+    const aim = a.aim.clone().normalize();
+    a.vel.multiplyScalar(Math.exp(-dt * 6));
+    if (act.phase === 'impale') {
+      if (b && !b.disposed) {
+        const hip = (b.hipH || b.def.height * 0.52);
+        b.pos.copy(fist).addScaledVector(aim, 0.62); b.pos.y -= hip * 0.25;
+        b.yaw = Math.atan2(-aim.x, -aim.z); b.state = 'air'; b.vel.set(0, 0, 0);
+        if (b.rig?.body) b.rig.body.rotation.set(1.2, 0, 0);
+        if ((act.t * 18 | 0) !== ((act.t - dt) * 18 | 0)) this.fx.blood?.(fist.clone().addScaledVector(aim, 0.4), aim);
+      }
+      if (act.t >= F.impale) act.phase = 'toss';
+      return;
+    }
+    if (!act.peeled && b) {
+      act.peeled = true;
+      const side = t4.set(-aim.z, 0, aim.x); if (side.lengthSq() < 1e-6) side.set(1, 0, 0); side.normalize();
+      const dir = t2.copy(aim).multiplyScalar(-0.2).addScaledVector(side, 1).addScaledVector(V(0, 1, 0), F.tossUp).normalize();
+      if (b.rig?.body) b.rig.body.rotation.set(0, 0, 0);
+      b.finishedBy = null;
+      b.vel.copy(dir).multiplyScalar(F.tossSpeed / (b.def.mass || 1));
+      if (!b.ragdoll) this.startRagdoll(b, 12);
+      this.fx.blood?.(this.chest(b, t1), dir);
+      this.burst(this.chest(b, t3), a, 40, 14);
+      this.stats.hits.push({ t: this.t, kind: 'finisherToss', amount: 0, target: b.key, attacker: a.key });
+    }
+    if (act.t >= act.dur) a.action = null;
+  }
   tryPunch(a, b) {
     const ca = this.chest(a, t1), cb = this.chest(b, t2), to = t3.copy(cb).sub(ca); const d = to.length();
     const reach = 3.2 + a.def.height * 0.3;
@@ -1140,12 +1357,16 @@ export class Combat {
     const dbase = act?.dashed ? act.dashPre + DASH.speed * 0.3 : 0; // (lunge hits mid-dash would otherwise count the full 230 m/s)
     const sp = act?.dashed ? clamp(Math.max(rel, dbase - b.vel.dot(to)), 0, dbase + 20) : Math.max(0, rel);
     const L = act?.lunge ? DASH.impact : null, fire = a.def.style === 'fire';
-    const dmg = this.damage(b, 9 + 0.24 * sp + (L ? L.dmgBonus : 0), a, 'punch', { speed: sp, lunge: !!L });
+    const mul = a.def.punchPower || 1;
+    const est = (9 + 0.24 * sp + (L ? L.dmgBonus : 0)) * mul;
+    if (this.wouldFinish(a, b, est)) { this.startFinisher(a, b, est, 'punch'); this.punchSfx(L ? 1 : clamp(sp / 160, 0.2, 0.9), a, b); this.endDash(a, act); if (act) { act.done = true; act.warn = false; } return est; }
+    const dmg = this.damage(b, est, a, 'punch', { speed: sp, lunge: !!L });
     this.punchSfx(L ? 1 : clamp(sp / 160, 0.2, 0.9), a, b);
     const dir = this.punchDir(a, to);
     const cw = a === this.player && this.counterWin > 0 ? DODGE.bonus : 1; // dodge counter window: a little extra knockback
     if (cw > 1) this.stats.hits.push({ t: this.t, kind: 'dodgeCounter', amount: 0, target: b.key, attacker: a.key });
-    if (L) this.knockback(b, dir, (L.kb + L.kbSpeed * sp) * cw, 0, true, L.spin); else this.knockback(b, dir, (48 + 0.5 * sp) * cw, 0, true, 10);
+    const pmul = a.def.punchPower || 1;
+    if (L) this.knockback(b, dir, (L.kb + L.kbSpeed * sp) * cw * pmul, 0, true, L.spin); else this.knockback(b, dir, (48 + 0.5 * sp) * cw * pmul, 0, true, 10);
     if (dir.y < -0.3) { b.ragdoll.punchedDown = true; this.stats.hits.push({ t: this.t, kind: 'punchDown', amount: 0, vy: b.vel.y, target: b.key, attacker: a.key }); }
     const hp = cb.clone().addScaledVector(to, -0.4);
     if (L) { // Superman punch impact: oriented shock ring + ground ring, big flash, debris burst, shake, FOV punch
@@ -1467,7 +1688,7 @@ export class Combat {
   aiStart(ai, type, dir) {
     if (!this.canStartAttack(ai)) return false;
     if ((type === 'tackle' || type === 'grab') && this.grabBusy(ai)) return false;
-    const ok = this.start(ai, type, dir, this.player); // always home on the player
+    const ok = this.start(ai, type, dir, this.prey(ai) || this.player);
     if (ok) { this.coord.lastAtk = this.wt; this.coord.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ai.key, type }); if (this.coord.starts.length > 80) this.coord.starts.shift(); }
     return ok;
   }
@@ -1554,7 +1775,16 @@ export class Combat {
     }
     if (B.think <= 0 && this.canAct(ai) && !player.ragdoll && !(busy && !lead)) {
       B.think = 0.28 + Math.random() * 0.4;
-      const type = this.chooseAttack();
+      if (ai.def.tornado && !ai.playable && (ai.cd.tornado || 0) <= 0 && d <= TORNADO.galeR + 10 && (this.forceTornado || Math.random() < TORNADO.chance)) {
+        if (this.startTornado(ai, player)) { C.lastAtk = this.wt; return inp; }
+      }
+      let type = this.chooseAttack();
+      // Against Villain C, a 'grab' (or a grab from below / behind) is the leg-grab variant so he can use his spin break.
+      const behind = dir.dot(V(Math.sin(player.yaw), 0, Math.cos(player.yaw))) > 0.35;
+      const below = ai.pos.y + 0.8 < player.pos.y;
+      if ((type === 'grab' || behind || below) && player.def.tornado && pFree && !busy && this.canStartAttack(ai) && d < LEG.passRange + 2) {
+        this.legGrab(ai, player); C.lastAtk = this.wt; C.starts.push({ t: +this.t.toFixed(3), key: ai.key, type: 'leggrab' }); return inp;
+      }
       const range = type === 'punch' ? VILLAIN_ATK.punchRange : type === 'grab' ? VILLAIN_ATK.grabRange : VILLAIN_ATK.tackleRange;
       const minR = type === 'punch' ? VILLAIN_ATK.punchMin : type === 'grab' ? VILLAIN_ATK.grabMin : VILLAIN_ATK.tackleMin;
       const cdOk = type === 'punch' ? ai.cd.punch <= 0 : ai.cd.tackle <= 0;
@@ -1567,6 +1797,122 @@ export class Combat {
     return inp;
   }
 
+  // Villain / ally focus: villains sometimes peel off onto the ally (hysteresis so they don't flicker).
+  prey(ai, dt = 0) {
+    const P = this.player, A = this.ally;
+    if (!A || A === P || A.ko || A.parked || A.disposed || A.playable && A === P) return P;
+    const B = this.brainOf(ai);
+    if (dt) B.preyT = (B.preyT || 0) - dt;
+    if (!B.prey || B.prey.ko || B.prey.parked || B.preyT <= 0) {
+      const closer = A.pos.distanceTo(ai.pos) + 4 < P.pos.distanceTo(ai.pos);
+      B.prey = (closer || Math.random() < 0.4) ? A : P;
+      B.preyT = 2.8 + Math.random() * 3.2;
+    }
+    return B.prey || P;
+  }
+  // Ally AI: reuse the villain thinker (punch / grab / tackle, no beams), but hunt the nearest live villain
+  // and stay close to the player. Cheap — same routine, no extra systems.
+  allyInput(dt, ally, player) {
+    const live = this.alive().filter(e => e !== ally && !e.disposed);
+    const foe = live.length ? live.reduce((b, e) => ally.pos.distanceTo(e.pos) < ally.pos.distanceTo(b.pos) ? e : b, live[0]) : null;
+    this.brainOf(ally);
+    if (!foe) {
+      // no villains: fly alongside the player
+      const inp = { moveX: 0, moveY: 0, jump: false, jumpPressed: false, jumpReleased: false, boost: 0, descend: 0, cancelPressed: false };
+      const off = V(Math.cos(player.yaw + 1.2) * 8, 0, Math.sin(player.yaw + 1.2) * 8);
+      const goal = player.pos.clone().add(off); goal.y = Math.max(player.pos.y, 1);
+      const to = goal.sub(ally.pos); const d = to.length();
+      const c = ally.aiCam; const flat = V(to.x, 0, to.z); if (flat.lengthSq() > 1e-6) flat.normalize();
+      c.flatForward.copy(flat); c.right.set(-flat.z, 0, flat.x); c.yawFacing = Math.atan2(flat.x, flat.z); c.forward.copy(d > 1e-3 ? to.normalize() : flat);
+      inp.moveY = d > 3 ? 1 : 0; inp.boost = d > 20 ? 1 : 0;
+      if (player.state !== 'ground' && ally.state === 'ground') ally.forceFly();
+      return inp;
+    }
+    // run the villain AI against the chosen foe (no 1.2 s telegraph: ally.playable or !villain)
+    const was = this.player;
+    // temporarily treat the foe as the "player" the thinker chases
+    const inp = this.aiInput(dt, ally, foe);
+    this.player = was;
+    // spring back toward the player if we drifted too far
+    const sep = ally.pos.distanceTo(player.pos);
+    if (sep > 55) { inp.moveY = 1; inp.boost = 1; }
+    return inp;
+  }
+
+  startTornado(h, target) {
+    if (!h?.def?.tornado) return false;
+    if (!this.canAct(h) || (h.cd.tornado || 0) > 0) return false;
+    const enemy = h !== this.player && !h.playable;
+    if (target && !target.ko) {
+      const to = this.chest(target, V()).sub(this.chest(h, V())); if (to.lengthSq() > 1e-6) h.aim.copy(to.normalize());
+    }
+    const tel = enemy ? TORNADO.telegraph : TORNADO.playerWind;
+    h.action = {
+      type: 'tornado', kind: 'tornado', t: 0, dur: tel + TORNADO.gale + 0.4,
+      target: target && !target.ko ? target : null,
+      warn: !!enemy, telegraph: tel, telegraphDur: tel,
+      impactAt: this.wt + tel, pending: null, gale: 0, punched: false,
+    };
+    h.cd.tornado = TORNADO.cd;
+    this.lastCombat = this.t;
+    this.coord.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: h.key, type: 'tornado' });
+    if (this.coord.starts.length > 80) this.coord.starts.shift();
+    return true;
+  }
+  tornadoStep(dt, a, b) {
+    const act = a.action, T = TORNADO;
+    const tgt = (!act.dodged && act.target && !act.target.ko && !act.target.disposed) ? act.target : (b && !b.ko ? b : null);
+    if (act.telegraph > 0) {
+      act.telegraph = Math.max(0, (act.impactAt ?? this.wt) - this.wt);
+      if (tgt) {
+        const to = this.chest(tgt, t1).sub(this.chest(a, t2)); if (to.lengthSq() > 1e-6) a.aim.copy(to.normalize());
+      }
+      a.vel.multiplyScalar(Math.exp(-dt * 5));
+      if (act.telegraph > 0) return;
+      act.warn = false; act.gale = 0; this.clearWarn(a); act.warn = false;
+    }
+    act.gale = (act.gale || 0) + dt;
+    const chest = this.chest(a, t1);
+    this.fx.vortex?.(chest, T.galeR, 1 + act.gale, dt);
+    if (tgt && !(tgt.dodgeUntil > this.t && tgt.invulnT > 0)) {
+      const to = chest.clone().sub(this.chest(tgt, t2));
+      const d = to.length() || 1; to.divideScalar(d);
+      if (d > T.hold) {
+        const step = Math.min(d - T.hold, T.pull * dt);
+        tgt.pos.addScaledVector(to, step);
+        tgt.vel.lerp(to.clone().multiplyScalar(14), Math.min(1, dt * 6));
+        if (tgt.state === 'ground' && tgt.pos.y > 0.4) tgt.state = 'air';
+      }
+    } else if (tgt && tgt.dodgeUntil > this.t && !act.dodged) {
+      act.dodged = true; this.stats.hits.push({ t: this.t, kind: 'dodged', amount: 0, target: tgt.key, attacker: a.key });
+    }
+    if (act.gale >= T.gale && !act.punched) {
+      act.punched = true;
+      this.tornadoImpact(a, act.dodged ? null : tgt);
+    }
+    if (act.t >= act.dur) a.action = null;
+  }
+  tornadoImpact(a, b) {
+    const T = TORNADO;
+    const hp = this.chest(a, t1).addScaledVector(a.aim, 0.9).clone();
+    const ts = (a.isPlayer && a.def.tornado) ? (a.def.tornadoBoomScale || 2.2) : 1;
+    const r1 = 48 * ts, r2 = 36 * ts;
+    this.fx.shockwaveOriented?.(hp, a.aim.clone(), 0xe8f0ff, r1, 0.7, 0.95);
+    this.fx.shockwave(hp.clone().setY(Math.max(0.15, hp.y - 1.0)), 0xd0d8ea, r2);
+    this.lastTornadoShock = { r1, r2, scale: ts, attacker: a.key };
+    this.fx.flash?.(hp, 0xf4f7ff, 200, 0.45);
+    this.burst(hp, a, 180, 32);
+    a.impactBoom?.(a.aim);
+    this.shakeNear(hp, T.shake);
+    if (a.isPlayer) a.fovKick = (a.fovKick || 0) + 10;
+    if (!b || b.ko) { this.stats.hits.push({ t: this.t, kind: 'tornado', amount: 0, target: b?.key, attacker: a.key, whiff: true }); return; }
+    const dmg = this.damage(b, T.dmg, a, 'tornado', { cap: T.cap });
+    const dir = this.chest(b, t2).sub(this.chest(a, t3)); if (dir.lengthSq() < 1e-6) dir.copy(a.aim); else dir.normalize();
+    this.knockback(b, dir, T.kb, T.kbUp / Math.max(1, dir.length() || 1), true, 16);
+    this.punchSfx(1, a, b);
+    return dmg;
+  }
+
   // respawn helpers
   respawnNear(h, other) {
     const a = Math.random() * Math.PI * 2; const p = other.pos.clone().add(V(Math.cos(a) * 45, 0, Math.sin(a) * 45));
@@ -1575,7 +1921,7 @@ export class Combat {
   }
   reset(h, p) {
     if (h.legGrabbing) this.releaseLeg(h); if (h.legGrabbedBy) this.releaseLeg(h.legGrabbedBy);
-    h.endSuper?.(); h.endSprint?.(); h.ko = false; h.hp = h.maxHp; h.ragdoll = null; h.grabbedBy = null; h.grabbing = null; this.clearWarn(h); h.action = null; h.knockT = 0; h.landT = 0; h.legAlpha = undefined;
+    h.endSuper?.(); h.endSprint?.(); h.ko = false; h.hp = h.maxHp; h._recoverRoll = null; h._recoverT = 0; h._recoverTried = false; h.ragdoll = null; h.grabbedBy = null; h.grabbing = null; this.clearWarn(h); h.action = null; h.knockT = 0; h.landT = 0; h.legAlpha = undefined;
     if (p) h.pos.copy(p); h.vel.set(0, 0, 0); h.rig.body.rotation.set(0, 0, 0); h.state = h.pos.y > 0.5 ? 'air' : 'ground';
   }
   inCombat(player, enemies) {
