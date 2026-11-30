@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { PLAYER_GRAB } from './heroes.js';
 import { whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx, sonicBoomSound } from './audio.js';
 // Combat: the player (Tiger or Centurion) vs two computer-controlled villains at once (coordinated: one grab at a time,
-// staggered attacks), player-only beams (Tiger roar blast / Centurion eye beam),
+// staggered attacks), beams (Tiger roar blast / Centurion eye beam) for the player and for those two as an AI ally,
 // tackle-grab that can smash the target into buildings, super punch with ragdoll, momentum-based damage,
 // procedural ragdoll with building/ground collisions, KO + respawn, and the AI opponent.
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
@@ -45,6 +45,14 @@ export function chooseVillainAttack(r = Math.random()) {
   if (r < VILLAIN_ATK.grab) return 'grab';
   if (r < VILLAIN_ATK.grab + VILLAIN_ATK.punch) return 'punch';
   return 'tackle';
+}
+// Ally hero attack mix (Ben): when Tiger or Centurion is the AI ally, each attack decision is
+// 25% that hero's RT special (roar blast / eye beam), 25% grab, 50% punch. Thrug as an ally keeps the villain mix.
+export const ALLY_ATK = { blast: 0.25, grab: 0.25, punch: 0.50 };
+export function chooseAllyHeroAttack(r = Math.random()) {
+  if (r < ALLY_ATK.blast) return 'blast';
+  if (r < ALLY_ATK.blast + ALLY_ATK.grab) return 'grab';
+  return 'punch';
 }
 // Villain C tornado punch: RT as the player; a rare 1.2 s telegraphed special as an enemy.
 // Gale pulls the target in (~0.9 s), then the strongest punch in the game (above the face-slam cap of 110).
@@ -198,9 +206,12 @@ export class Combat {
     this.cGold0 = new THREE.Color(7, 6, 3.5); this.cGold1 = new THREE.Color(2.5, 1.6, 0.4);
     this.lockOn = false; this.lockLostT = 0; this.lockPop = 0; this.reticle = makeReticle(); scene.add(this.reticle);
     // faint yellow attack telegraph (glow on the villain; HUD draws a soft screen-edge tint). Xbox-safe: no post-processing.
-    this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND;
+    this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.ALLY_ATK = ALLY_ATK; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND;
   }
   chooseAttack(r) { return chooseVillainAttack(r); }
+  chooseAllyAttack(r) { return chooseAllyHeroAttack(r); }
+  // Tiger / Centurion as the AI ally may use their player RT beam; villains (including Thrug) may not.
+  isBeamAlly(h) { return !!(h && this.ally === h && h !== this.player && (h.key === 'tiger' || h.key === 'centurion')); }
 
   // ---------- AI brains (one per villain) ----------
   brainOf(v) {
@@ -372,7 +383,7 @@ export class Combat {
     const kind = type === 'grab' ? 'grab' : type;
     const move = type === 'grab' ? 'tackle' : type;
     if (!this.canAct(h) || (h.cd[move] ?? 0) > 0) return false;
-    if (move === 'blast' && (h.def.villain || (this.player && h !== this.player))) return false; // eye beam / roar blast are player-only (villains have no beams)
+    if (move === 'blast' && (h.def.villain || (this.player && h !== this.player && !this.isBeamAlly(h)))) return false; // beams: player, or Tiger / Centurion as ally (never villains / Thrug)
     h.aim.copy(aim).normalize(); h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
     h.cd[move] = MOVES[move].cd;
     if (move === 'blast' && (h.def.style === 'clean' || h.def.style === 'fire')) { Object.assign(h.action, { beam: true, dur: 99, onT: 0, hitT: 0, dmgAcc: 0 }); h.cd.blast = 0; }
@@ -1408,11 +1419,15 @@ export class Combat {
     if (!act.sfx) act.sfx = (roar ? roarSound() : laserSound()) || { stop() {} }; // roar sample / laser start -> loop -> tail
     a.eyeGlow = Math.min(1, act.t / C.charge);
     const mid = this.beamOrigin(a, V());
+    const okTgt = h => h && !h.ko && h !== a && h !== this.player;
+    const aimTgt = okTgt(b) ? b : (okTgt(act.target) ? act.target : null);
     const lock = isP ? this.lockTarget() : null;
     let dir;
-    if (lock) dir = this.chest(b, V()).sub(mid).normalize();
-    else { const fwd = isP && this.camFwd ? this.camFwd : a.aim; const to = this.chest(b, V()).sub(mid); const d = to.length(); to.divideScalar(d || 1);
-      dir = (!b.ko && d < 260 && (to.dot(fwd) > C.snap || d < 5)) ? to : fwd.clone().normalize(); }
+    const fwd = isP && this.camFwd ? this.camFwd : a.aim;
+    if (lock && aimTgt) dir = this.chest(aimTgt, V()).sub(mid).normalize();
+    else if (aimTgt) { const to = this.chest(aimTgt, V()).sub(mid); const d = to.length(); to.divideScalar(d || 1);
+      dir = (d < 260 && (to.dot(fwd) > C.snap || d < 5)) ? to : fwd.clone().normalize(); }
+    else dir = fwd.clone().normalize();
     a.aim.lerp(dir, Math.min(1, dt * 14)).normalize(); dir = a.aim.clone();
     if (act.t < C.charge) { // wind-up
       a.beamTarget = mid.clone().addScaledVector(dir, 30); this.eyeBeam = { owner: a, on: false, roar, sfx: act.sfx };
@@ -1431,10 +1446,10 @@ export class Combat {
       if (p.y < 0) { len = s; hit = 'ground'; break; }
       if (this.city.heightAt(p.x, p.z) > p.y) { len = s; hit = 'wall'; break; }
     }
-    // the first villain along the beam takes it (either villain, not only the aimed one)
+    // the first villain along the beam takes it (either villain, not only the aimed one). Never the player or the firer.
     let cb = null, hv = null;
-    for (const v of (isP ? this.enemies : [b])) {
-      if (!v || v.ko || v === a) continue;
+    for (const v of this.enemies) {
+      if (!v || v.ko || v === a || v === this.player) continue;
       const c = this.chest(v, V()), tc = clamp(t1.copy(c).sub(mid).dot(dir), 0, C.range);
       const hitR = roar ? C.r0 + C.spread * tc + C.body : C.hitR;
       if (tc < len && t3.copy(mid).addScaledVector(dir, tc).distanceTo(c) < hitR) { len = tc; hit = 'enemy'; cb = c; hv = v; }
@@ -1472,7 +1487,8 @@ export class Combat {
   }
   endEyeBeam(a, b, act, dir, end) {
     const roar = a.def.style === 'fire', kind = roar ? 'roar' : 'eyebeam';
-    if (act.hitT > 0 && !b.ko && !b.grabbedBy) { // explosion on the victim: final shove scaled by how long the beam held them
+    const foe = b && b !== a && b !== this.player && !(this.ally && b === this.ally);
+    if (foe && act.hitT > 0 && !b.ko && !b.grabbedBy) { // explosion on the victim: final shove scaled by how long the beam held them
       const k = Math.min(1, act.hitT / 1.0), m = b.def.mass;
       this.damage(b, 6 + 10 * k, a, kind, { charge: +k.toFixed(2), final: true });
       if (!b.ko) { if (b.ragdoll) b.vel.addScaledVector(dir, (30 + 90 * k) / m); else { b.vel.copy(dir).multiplyScalar((50 + 110 * k) / m); this.startRagdoll(b, 8 + 6 * k); } }
@@ -1780,7 +1796,21 @@ export class Combat {
       if (ai.def.tornado && !ai.playable && (ai.cd.tornado || 0) <= 0 && d <= TORNADO.galeR + 10 && (this.forceTornado || Math.random() < TORNADO.chance)) {
         if (this.startTornado(ai, player)) { C.lastAtk = this.wt; return inp; }
       }
-      let type = this.chooseAttack();
+      const beamAlly = this.isBeamAlly(ai);
+      let type = beamAlly ? this.chooseAllyAttack() : this.chooseAttack();
+      // Ally Tiger / Centurion RT special: same start() / beam path as the player, aimed at the chased foe.
+      if (type === 'blast') {
+        const range = ai.def.style === 'fire' ? ROAR.range : EYE.range;
+        const pBusy = player.grabbedBy || player.legGrabbedBy;
+        if ((ai.cd.blast || 0) <= 0 && !pBusy && d <= range && this.canStartAttack(ai)) {
+          if (this.start(ai, 'blast', dir, player)) {
+            C.lastAtk = this.wt; C.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ai.key, type: 'blast' });
+            if (C.starts.length > 80) C.starts.shift();
+            B.mode = 'circle'; return inp;
+          }
+        }
+        type = 'punch'; // special on cooldown or out of range: punch instead
+      }
       // Against Villain C, a 'grab' (or a grab from below / behind) is the leg-grab variant so he can use his spin break.
       const behind = dir.dot(V(Math.sin(player.yaw), 0, Math.cos(player.yaw))) > 0.35;
       const below = ai.pos.y + 0.8 < player.pos.y;
@@ -1794,7 +1824,7 @@ export class Combat {
       if (cdOk && !pBusy && d <= range && d >= minR * 0.25) {
         if (this.aiStart(ai, type, dir)) B.mode = 'circle';
       } else if (Math.random() > 0.82) B.mode = B.mode === 'rush' ? 'circle' : 'rush';
-      // (no ranged blast / beams / roar: villains only move, fly, punch, grab and tackle)
+      // (villains have no beams / roar; Tiger / Centurion allies already handled blast above)
     }
     return inp;
   }
@@ -1812,8 +1842,8 @@ export class Combat {
     }
     return B.prey || P;
   }
-  // Ally AI: reuse the villain thinker (punch / grab / tackle, no beams), but hunt the nearest live villain
-  // and stay close to the player. Cheap — same routine, no extra systems.
+  // Ally AI: reuse the villain thinker, but hunt the nearest live villain and stay close to the player.
+  // Tiger / Centurion roll blast / grab / punch (ALLY_ATK); Thrug keeps the villain mix (no beams).
   allyInput(dt, ally, player) {
     const live = this.alive().filter(e => e !== ally && !e.disposed);
     const foe = live.length ? live.reduce((b, e) => ally.pos.distanceTo(e.pos) < ally.pos.distanceTo(b.pos) ? e : b, live[0]) : null;
