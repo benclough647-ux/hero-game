@@ -34,7 +34,7 @@ export const SLAM = { windup: 0.12, lift: 3, base: 120, accel: 2600, maxSpeed: 5
 // the 'lead' role (rushes in) swaps every lead0..lead1 s while the other circles wider
 export const VILLAIN_AI = { gap: 0.4, lead0: 4, lead1: 7, supportDist: 24, sep: 7 };
 // villain attack mix (Ben): when they choose an attack, 25% choke-grab, 50% punch, 25% body-tackle.
-// every villain attack telegraphs for `telegraph` s of world time (faint yellow warning) before the hit lands.
+// every villain attack telegraphs for `telegraph` s of world time before the hit lands (faint yellow warning only if aimed at the player, not the ally).
 // punch lunge (villain only): much longer/faster than the player's DASH, and strong homing to the player's current position.
 export const VILLAIN_ATK = {
   grab: 0.25, punch: 0.50, tackle: 0.25, telegraph: 1.2,
@@ -459,13 +459,15 @@ export class Combat {
       this.shakeNear(a.pos, 0.25);
     }
   }
-  // which villain (if any) is in the 1.2 s warning window, for the glow + HUD tint
+  // which villain (if any) is in the 1.2 s warning window, for the glow + HUD tint.
+  // only attacks aimed at the player-controlled hero (combat.player): if the ally is the target, no yellow indicator.
   warningState(cam) {
     let who = null;
     for (const e of this.enemies) {
       const a = e.action; if (!a || !a.warn || a.done || e.ragdoll || e.ko) continue;
       if (a.mode && a.mode !== 'drive') continue; // choke hold / follow-through: warning is over
       if (a.kind === 'punch' && a.swingT > 0.2 && !a.dash) continue;
+      if (a.target !== this.player) continue; // ally (or anyone else / no target after a dodge): not "at you"
       who = e; break;
     }
     if (!who) { if (this.warnGlow) this.warnGlow.visible = false; this.warn = null; return { on: false, k: 0, sx: 0, sy: 0, kind: null, left: 0, attacker: null, glow: false }; }
