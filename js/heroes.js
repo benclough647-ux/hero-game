@@ -1475,7 +1475,7 @@ export class Hero {
     const wind = this.vel.clone().multiplyScalar(-1 / sc); const wl = wind.length(); if (wl > 30) wind.multiplyScalar(30 / wl); wind.applyQuaternion(this._q);
     r.cape.update(Math.min(dt, 1 / 30), g, wind, Math.min(60, 4 + sp * 0.5));
     r.head.rotation.x = -fb * 1.1;
-    if (fire) this.fireFx(dt, fly);
+    if (fire) this.fireFx(dt, fly); else this.windAudio(fly);
   }
   animateArms(dt, run, fb, bodyPitch) {
     const sh = this.shoulders; if (!sh) return;
@@ -1623,9 +1623,13 @@ export class Hero {
       }
     }
   }
-  // Centurion's flight wind (the hero you control only, only while flying): volume + pitch follow flight speed
+  // Flight wind: Centurion (the hero you control) and Thrug in every role (player, ally, enemy).
+  // Reuses Centurion's synthesised windSound; volume + pitch follow flight speed. Tiger and villains A/B stay silent.
+  usesFlightWind() {
+    return this.visibleFlag && this.def.style !== 'fire' && (this.key === 'centurion' || this.key === 'villainC');
+  }
   windAudio(fly) {
-    const mine = Hero.audioHero === this && this.visibleFlag && !this.def.villain && this.def.style !== 'fire';
+    const mine = this.usesFlightWind() && (this.key === 'villainC' || Hero.audioHero === this);
     const k = mine && fly && !this.ragdoll && !this.ko ? this.vel.length() / this.def.flyBoost : 0;
     this.windLevel = k;
     if (k < 0.004) { if (this.windSnd) this.windSnd.set(0); return; }
