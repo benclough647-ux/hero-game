@@ -1623,13 +1623,15 @@ export class Hero {
       }
     }
   }
-  // Flight wind: Centurion (the hero you control) and Thrug in every role (player, ally, enemy).
-  // Reuses Centurion's synthesised windSound; volume + pitch follow flight speed. Tiger and villains A/B stay silent.
+  // Flight wind: Centurion or Thrug, only when you are the hero being controlled (Hero.audioHero / combat.player).
+  // Reuses Centurion's synthesised windSound; volume + pitch follow flight speed.
+  // Ally or enemy Thrug, Tiger, and villains A/B stay silent, like every other non-player flyer.
   usesFlightWind() {
     return this.visibleFlag && this.def.style !== 'fire' && (this.key === 'centurion' || this.key === 'villainC');
   }
   windAudio(fly) {
-    const mine = this.usesFlightWind() && (this.key === 'villainC' || Hero.audioHero === this);
+    // isPlayer !== false is a safety net so a stale audioHero after a swap cannot let ally/enemy Thrug drive the loop.
+    const mine = this.usesFlightWind() && Hero.audioHero === this && this.isPlayer !== false;
     const k = mine && fly && !this.ragdoll && !this.ko ? this.vel.length() / this.def.flyBoost : 0;
     this.windLevel = k;
     if (k < 0.004) { if (this.windSnd) this.windSnd.set(0); return; }

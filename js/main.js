@@ -208,6 +208,7 @@ function switchHero(toKey) {
   else { a.setVisible(false); a.parked = true; }
   b.parked = false; b.setVisible(true); b.isPlayer = true;
   idx = heroes.indexOf(b);
+  Hero.audioHero = b; // looping flight sounds follow the swap immediately (no leftover ally Thrug wind)
   if (ally === b) { ally = null; combat.ally = null; }
   hud.say(`You: ${b.def.name}`);
 }
@@ -435,6 +436,7 @@ function combatFrame(dt, inp) {
   // Otherwise a just-swapped hero leaves this.player pointing at the parked previous character,
   // and a force-leg-grab (or any AI attack) can attach to the wrong body.
   combat.player = P;
+  Hero.audioHero = P; // before update()/animate(), so flight wind matches the hero you control
   combat.ally = (ally && ally !== P && !ally.disposed && !ally.parked) ? ally : null;
   if (canToggleSlowmo(P, dt) && inp?.yPressed) { if (slow.byDodge) slow.byDodge = false; else setSlowmo(!slow.on); } // Y during a dodge window: keep the slow motion on // (grabbed: combat.update turns Y into the counter)
   stepSlowmo(dt); const wdt = dt * slow.rate; // world time

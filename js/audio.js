@@ -228,7 +228,7 @@ export function laserSound() {
     if (B.laserTail) { play(B.laserTail, n + 0.01, 1, 1, out); log.tail = true; }
   } };
 }
-// Flight wind (Centurion when you control him, and Thrug in every role): no wind clip was supplied, so it is
+// Flight wind (Centurion or Thrug when you control them): no wind clip was supplied, so it is
 // synthesised: looped noise through a band-pass (rush) + low-pass (roar) with a slow gust LFO.
 // set(k) with k = flight speed / boost speed (0 ... ~1.5 at super speed): volume and filter pitch both rise with speed.
 export const WIND = { gain0: 0.03, gain1: 0.34, bp0: 260, bp1: 1900, lp0: 500, lp1: 5200, rate0: 0.75, rate1: 1.35 };
