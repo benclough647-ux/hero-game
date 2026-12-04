@@ -68,8 +68,10 @@ export const C_RECOVER = { chance: 0.5, after: 0.28 };
 // counter when the player presses Y. Tests stub Math.random (< chance succeeds).
 export const C_GRAB_COUNTER = { chance: 0.5 };
 // Enemy Thrug only: all of his attacks deal 2x their current damage (caps included).
-// A hit or launch from him also blocks the player's mid-air recover until they land.
 export const C_ENEMY_DMG = { mul: 2 };
+// Enemy Thrug only: punch-type launches (normal / lunge punch, backhand, tornado)
+// get 1.5x knockback. Playable and ally Thrug keep their existing punchPower knockback.
+export const C_ENEMY_KB = { mul: 1.5 };
 // Player finisher (all playable heroes): when a punch / finishing counter would kill the target, or they are at
 // or under 10% HP, the punch impales them through the torso (cheap blood), then the body is peeled off the fist and tossed.
 // Villain C's leg-grab spin-launch counter is exempt and stays a launch.
@@ -213,7 +215,7 @@ export class Combat {
     this.cGold0 = new THREE.Color(7, 6, 3.5); this.cGold1 = new THREE.Color(2.5, 1.6, 0.4);
     this.lockOn = false; this.lockLostT = 0; this.lockPop = 0; this.reticle = makeReticle(); scene.add(this.reticle);
     // faint yellow attack telegraph (glow on the villain; HUD draws a soft screen-edge tint). Xbox-safe: no post-processing.
-    this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.ALLY_ATK = ALLY_ATK; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.C_GRAB_COUNTER = C_GRAB_COUNTER; this.C_ENEMY_DMG = C_ENEMY_DMG; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND;
+    this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.ALLY_ATK = ALLY_ATK; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.C_GRAB_COUNTER = C_GRAB_COUNTER; this.C_ENEMY_DMG = C_ENEMY_DMG; this.C_ENEMY_KB = C_ENEMY_KB; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND;
   }
   chooseAttack(r) { return chooseVillainAttack(r); }
   chooseAllyAttack(r) { return chooseAllyHeroAttack(r); }
@@ -513,7 +515,6 @@ export class Combat {
     amount = Math.round(clamp(amount, 1, (extra.cap ?? 60) * (enemyC ? C_ENEMY_DMG.mul : 1)));
     target.hp = Math.max(0, target.hp - amount); target.lastHitT = this.t; this.lastCombat = this.t;
     this.stats.hits.push({ t: this.t, kind, amount, target: target.key, attacker: attacker?.key, ...extra });
-    if (target === this.player && enemyC) target.noAirRecover = true;
     if (target.hp <= 0) this.knockOut(target, extra);
     return amount;
   }
@@ -605,7 +606,7 @@ export class Combat {
     // recovery backflip: double-tap jump while tumbling (player only, never the AI)
     if (inp && inp.jumpPressed && player.ragdoll && !player.ko && !player.grabbedBy) {
       const rd = player.ragdoll;
-      if (rd.getUp <= 0 && player.cd.recover <= 0 && !player.noAirRecover && this.t - (rd.lastTap ?? -9) < 0.3) this.recover(player);
+      if (rd.getUp <= 0 && player.cd.recover <= 0 && this.t - (rd.lastTap ?? -9) < 0.3) this.recover(player);
       else rd.lastTap = this.t;
     }
     for (const h of all) { const hdt = h === player ? dt : wdt;
@@ -960,7 +961,7 @@ export class Combat {
       this.releaseGrab(a); act.t = act.dur - 0.18;
       const dmg = this.damage(b, dmgAmt, a, 'backhand', { charge: +c.toFixed(2), speed: spd });
       this.punchSfx(0.5 + 0.5 * c, a, b);
-      b.vel.copy(dir).multiplyScalar(spd / (b.def.mass || 1)); this.startRagdoll(b, 15);
+      b.vel.copy(dir).multiplyScalar(this.punchKb(a, spd) / (b.def.mass || 1)); this.startRagdoll(b, 15);
       this.fx.shockwaveOriented?.(hp, dir, 0xfff2c8, 18 + 45 * c, 0.6, 0.85);
       this.fx.shockwave(hp.clone().setY(Math.max(0, hp.y - 1)), 0xe8e2d0, 15 + 30 * c);
       this.burst(hp, a, 80 + 120 * c, 20 + 20 * c); this.shakeNear(hp, 0.6 + 0.6 * c);
@@ -1027,6 +1028,11 @@ export class Combat {
   // ---- grab counter (player only on Y; enemy Thrug auto-counters 50% of grabs) ----
   isEnemyThrug(h) {
     return !!(h && h.key === 'villainC' && h.def?.tornado && !h.playable && h !== this.player && h !== this.ally);
+  }
+  // Enemy Thrug only: scale punch-type launch speed. Returns a finite speed (0 if the input was not).
+  punchKb(a, speed) {
+    const s = speed * (this.isEnemyThrug(a) ? C_ENEMY_KB.mul : 1);
+    return Number.isFinite(s) ? s : 0;
   }
   canCounter(h) {
     if (h !== this.player || h.ko || h.action?.type === 'counter') return false;
@@ -1306,7 +1312,6 @@ export class Combat {
     this.stats.hits.push({ t: this.t, kind: 'midRecover', amount: 0, target: h.key, roll: +h._recoverRoll.toFixed(3) });
   }
   recover(h) {
-    if (h.noAirRecover) return false; // enemy Thrug launch: no mid-air recover until you land
     const rd = h.ragdoll; if (!rd) return false;
     const q0 = rd.q.clone(); h.ragdoll = null; h.knockT = 0;
     h.vel.multiplyScalar(0.12); h.vel.y = Math.max(h.vel.y, 7);
@@ -1411,7 +1416,7 @@ export class Combat {
     const cw = a === this.player && this.counterWin > 0 ? DODGE.bonus : 1; // dodge counter window: a little extra knockback
     if (cw > 1) this.stats.hits.push({ t: this.t, kind: 'dodgeCounter', amount: 0, target: b.key, attacker: a.key });
     const pmul = a.def.punchPower || 1;
-    if (L) this.knockback(b, dir, (L.kb + L.kbSpeed * sp) * cw * pmul, 0, true, L.spin); else this.knockback(b, dir, (48 + 0.5 * sp) * cw * pmul, 0, true, 10);
+    if (L) this.knockback(b, dir, this.punchKb(a, (L.kb + L.kbSpeed * sp) * cw * pmul), 0, true, L.spin); else this.knockback(b, dir, this.punchKb(a, (48 + 0.5 * sp) * cw * pmul), 0, true, 10);
     if (dir.y < -0.3) { b.ragdoll.punchedDown = true; this.stats.hits.push({ t: this.t, kind: 'punchDown', amount: 0, vy: b.vel.y, target: b.key, attacker: a.key }); }
     const hp = cb.clone().addScaledVector(to, -0.4);
     if (L) { // Superman punch impact: oriented shock ring + ground ring, big flash, debris burst, shake, FOV punch
@@ -1668,7 +1673,6 @@ export class Combat {
       }
       if (h.pos.y <= floor) {
         h.pos.y = floor; onGround = true;
-        if (h.noAirRecover) h.noAirRecover = false; // landed: mid-air recover is allowed again
         if (h.vel.y < -4) {
           const imp = -h.vel.y;
           // punched down into the ground: the ground soaks the hit (crater + a small bounce), it doesn't fling them back up
@@ -1973,7 +1977,7 @@ export class Combat {
     if (!b || b.ko) { this.stats.hits.push({ t: this.t, kind: 'tornado', amount: 0, target: b?.key, attacker: a.key, whiff: true }); return; }
     const dmg = this.damage(b, T.dmg, a, 'tornado', { cap: T.cap });
     const dir = this.chest(b, t2).sub(this.chest(a, t3)); if (dir.lengthSq() < 1e-6) dir.copy(a.aim); else dir.normalize();
-    this.knockback(b, dir, T.kb, T.kbUp / Math.max(1, dir.length() || 1), true, 16);
+    this.knockback(b, dir, this.punchKb(a, T.kb), T.kbUp / Math.max(1, dir.length() || 1), true, 16);
     this.punchSfx(1, a, b);
     return dmg;
   }
@@ -1986,7 +1990,7 @@ export class Combat {
   }
   reset(h, p) {
     if (h.legGrabbing) this.releaseLeg(h); if (h.legGrabbedBy) this.releaseLeg(h.legGrabbedBy);
-    h.endSuper?.(); h.endSprint?.(); h.ko = false; h.hp = h.maxHp; h._recoverRoll = null; h._recoverT = 0; h._recoverTried = false; h.noAirRecover = false; h.ragdoll = null; h.grabbedBy = null; h.grabbing = null; this.clearWarn(h); h.action = null; h.knockT = 0; h.landT = 0; h.legAlpha = undefined;
+    h.endSuper?.(); h.endSprint?.(); h.ko = false; h.hp = h.maxHp; h._recoverRoll = null; h._recoverT = 0; h._recoverTried = false; h.ragdoll = null; h.grabbedBy = null; h.grabbing = null; this.clearWarn(h); h.action = null; h.knockT = 0; h.landT = 0; h.legAlpha = undefined;
     if (p) h.pos.copy(p); h.vel.set(0, 0, 0); h.rig.body.rotation.set(0, 0, 0); h.state = h.pos.y > 0.5 ? 'air' : 'ground';
   }
   inCombat(player, enemies) {
