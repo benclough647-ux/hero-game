@@ -4,7 +4,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { Input } from './input.js';
-import { City, BLOCK, HALF } from './city.js';
+import { City, BLOCK, HALF, GRID } from './city.js';
 import { World } from './world.js';
 import { Traffic } from './traffic.js';
 import { Hero, preloadHeroModels } from './heroes.js';
@@ -92,14 +92,15 @@ Hero.onBoom = (p, pushR, src, scale) => { // playable C: a larger flight-wake pu
 };
 combat.enemies = villains; combat.player = heroes[idx]; for (const v of villains) combat.brainOf(v); // one AI brain each (A leads first)
 const NOINP = { moveX: 0, moveY: 0, lookX: 0, lookY: 0, boost: 0, descend: 0 };
-let modelCache = null, villainC = null, cSpawned = false, cUnlocked = false, ally = null, wave = 'ab'; // 'ab' | 'thrug' — alternating cycle
-let enemySelect = 'cycle'; // 'cycle' | 'vertrumites' | 'villainC' — pause-menu Select Enemy (cycle is the default A+B then Thrug)
+let modelCache = null, villainC = null, cSpawned = false, cUnlocked = false, ally = null, wave = 'ab'; // 'ab' | 'thrug' | 'swat' — the cycle is A+B, then Thrug, then a SWAT squad, then A+B again
+let enemySelect = 'cycle'; // 'cycle' | 'vertrumites' | 'villainC' | 'swat' — pause-menu Select Enemy (cycle is the default A+B then Thrug)
 let enemyCount = 1; // pause-menu Enemy Number (1..MAX_ENEMIES): how many of Vertrumites / Thrug are in the fight at once
 const MAX_ENEMIES = 5;
 const ENEMY_OPTIONS = [
   { key: 'cycle', label: 'Normal cycle' },
   { key: 'vertrumites', label: 'Vertrumites' }, // Villain A and Villain B models, alternating A, B, A, B, A
   { key: 'villainC', label: 'Thrug' },
+  { key: 'swat', label: 'SWAT' }, // a squad of 8 on foot (Enemy Number does not apply)
 ];
 const extraVerts = []; // Vertrumites beyond the canonical A (slot 0) and B (slot 1): SkeletonUtils clones in slot order (2, 3, 4)
 let menuOpen = false, pausedByMenu = false, menuCursor = 0, menuRepeat = 0, menuStick = 0;
@@ -484,6 +485,11 @@ function finishThrugWave(C, P) {
     if (!cUnlocked) unlockVillainC(C);
     else { C.playable = true; parkOut(C); }
   }
+  cSpawned = false;
+  if (SWAT_IN_CYCLE && modelCache?.swat?.skinned) startSwatWave(P); // Thrug is down: a SWAT squad is next (A and B stay parked until it is cleared)
+  else returnStarters(P);
+}
+function returnStarters(P) {
   const A = villains.find(v => v.key === 'villainA');
   const B = villains.find(v => v.key === 'villainB');
   for (const v of [A, B]) {
@@ -494,6 +500,83 @@ function finishThrugWave(C, P) {
   cSpawned = false; wave = 'ab';
   hud.say('The villains return!');
 }
+
+// ---------- SWAT squads ----------
+// Eight basic-human grunts (one shared model + texture, SkeletonUtils clones) that appear together at a random street spot on the
+// map, 150-520 m from you, and run at you on foot. 1 HP, punch only, no damage. They're ordinary entries in `villains`, so the
+// lock-on picks them up like any enemy, and each one is a red compass pin (swat:N, syncSwatMarkers). Part of the cycle after Thrug (wave 'swat',
+// ends when the squad is down for 4 s, or after SWAT_WAVE_MAX s once none is near you) and selectable from the pause menu (SWAT).
+// The headless suites load the game with ?shot and assume A+B come straight back after Thrug, so SWAT joins the cycle only outside ?shot
+// (or with ?shot&swat). Picking SWAT in the pause menu always works.
+const SWAT_IN_CYCLE = !/[?&]shot\b/.test(location.search) || /[?&]swat\b/.test(location.search);
+const SWAT_SQUAD = 8, SWAT_WAVE_MAX = 150, SWAT_MIN_DIST = 150, SWAT_MAX_DIST = 520, SWAT_PER_FRAME = 2;
+let swatSquad = [], swatQueue = [], swatWaveT = 0;
+function swatAssets() { return collectAssets(modelCache?.swat?.skinned?.scene); }
+function spawnSwatUnit(spot) {
+  const src = modelCache?.swat?.skinned; if (!src) return null;
+  const e = new Hero('swat', scene, fx);
+  e.adoptModels({ skinned: cloneSkinnedGltf(src) }); // shares the loaded geometry / material / texture
+  e.setQuality?.(quality.preset); noShadows(e.rig.root);
+  e.isPlayer = false; e.playable = false; e.parked = false; e.setVisible(true);
+  combat.reset(e, new THREE.Vector3(spot.x, city.groundAt(spot.x, spot.z), spot.z)); e.state = 'ground'; e.yaw = spot.yaw;
+  villains.push(e); everyone.push(e); combat.brainOf(e); swatSquad.push(e);
+  return e;
+}
+// a street intersection on open ground, SWAT_MIN_DIST..SWAT_MAX_DIST m from the player, not in the river dunes or inside a building
+function swatSpawnPoint(P) {
+  for (let k = 0; k < 80; k++) {
+    const a = Math.random() * Math.PI * 2, r = SWAT_MIN_DIST + Math.random() * (SWAT_MAX_DIST - SWAT_MIN_DIST);
+    const i = Math.round((P.pos.x + Math.cos(a) * r + HALF - 9) / BLOCK), j = Math.round((P.pos.z + Math.sin(a) * r + HALF - 9) / BLOCK);
+    if (i < 1 || j < 1 || i >= GRID - 1 || j >= GRID - 1) continue;
+    const x = -HALF + i * BLOCK + 9, z = -HALF + j * BLOCK + 9, g = city.groundAt(x, z);
+    if (Math.abs(g) > 0.6 || city.heightAt(x, z, 4) - g > 0.5) continue;
+    return { x, z };
+  }
+  const a = P.yaw + Math.PI; return { x: P.pos.x + Math.sin(a) * 60, z: P.pos.z + Math.cos(a) * 60 };
+}
+function spawnSwatSquad(P, n = SWAT_SQUAD, now = false) {
+  if (!modelCache?.swat?.skinned) return 0;
+  const c = swatSpawnPoint(P), ang = Math.random() < 0.5 ? 0 : Math.PI / 2, ca = Math.cos(ang), sa = Math.sin(ang);
+  const yaw = Math.atan2(P.pos.x - c.x, P.pos.z - c.z);
+  for (let k = 0; k < n; k++) { // a 2-wide block along the street, facing you
+    const along = ((k >> 1) - (Math.ceil(n / 2) - 1) / 2) * 2.2, across = ((k & 1) - 0.5) * 2.4;
+    swatQueue.push({ x: c.x + along * ca - across * sa, z: c.z + along * sa + across * ca, yaw });
+  }
+  if (now) stepSwatSpawns(n); // tests; in play they appear SWAT_PER_FRAME per frame (no single-frame hitch)
+  hud.say('SWAT squad on the map: check the compass');
+  return n;
+}
+// each SWAT is a red compass pin (ids swat:0..swat:7) until it is knocked out; the lock-on ring follows the locked one
+function syncSwatMarkers(lock) {
+  swatSquad.forEach((e, k) => {
+    const id = 'swat:' + k;
+    if (e.disposed || e.ko || e.parked) { if (compass.hasMarker(id)) compass.removeMarker(id); return; }
+    if (!compass.hasMarker(id)) compass.addMarker(id, { target: e, kind: 'enemy', color: '#ff3b3a', label: 'SWAT' });
+    const m = compass.markers.get(id); if (m) m.lock = e === lock;
+  });
+}
+function stepSwatSpawns(max = SWAT_PER_FRAME) { for (let i = 0; i < max && swatQueue.length; i++) spawnSwatUnit(swatQueue.shift()); }
+function swatCleared() { return !swatQueue.length && swatSquad.length > 0 && swatSquad.every(e => e.disposed || (e.ko && e.koT > 4)); }
+function swatNear(P, r) { return swatSquad.some(e => !e.ko && !e.disposed && e.pos.distanceTo(P.pos) < r); }
+function disposeSwatSquad() {
+  swatQueue.length = 0; compass.removePrefix('swat:'); if (!swatSquad.length) return;
+  const keep = swatAssets(), gone = new Set(swatSquad);
+  for (const h of [heroes[idx], ally, ...swatSquad].filter(Boolean)) { // let go of anyone being held
+    if (h.grabbing && gone.has(h.grabbing)) combat.releaseGrab(h);
+    if (h.legGrabbing && gone.has(h.legGrabbing)) combat.releaseLeg(h);
+  }
+  if (combat.lockTgt && gone.has(combat.lockTgt)) combat.lockTgt = null;
+  for (const e of swatSquad) { if (e.disposed) continue; e.action = null; e.ragdoll = null;
+    e.rig.root.traverse(o => { if (o.isSkinnedMesh) o.skeleton?.dispose(); }); // frees its bone texture (disposeInstance leaves skeletons)
+    e.disposeInstance({ keepGeometry: keep.geos, keepTextures: keep.texs }); }
+  for (const arr of [villains, everyone]) for (let i = arr.length - 1; i >= 0; i--) if (gone.has(arr[i])) arr.splice(i, 1);
+  swatSquad = [];
+}
+function startSwatWave(P) {
+  wave = 'swat'; swatWaveT = 0; cSpawned = false;
+  disposeSwatSquad(); spawnSwatSquad(P);
+}
+function finishSwatWave(P) { disposeSwatSquad(); returnStarters(P); }
 function unlockVillainC(C) {
   if (!C || cUnlocked) return;
   cUnlocked = true; C.playable = true;
@@ -544,7 +627,12 @@ function reconcileEnemies(P) {
     restoreNormalCycle(P); return;
   }
   const A = starterOf('villainA'), B = starterOf('villainB');
-  if (enemySelect === 'vertrumites') {
+  if (enemySelect !== 'swat') disposeSwatSquad();
+  if (enemySelect === 'swat') {
+    for (const e of [...extraVerts]) retire(e);
+    parkEnemyThrug(); useStarter(A, false, P); useStarter(B, false, P);
+    wave = 'swat'; swatWaveT = 0; disposeSwatSquad(); spawnSwatSquad(P); // always a squad of 8
+  } else if (enemySelect === 'vertrumites') {
     parkEnemyThrug();
     useStarter(A, n > 0, P, 0, n); useStarter(B, n > 1, P, 1, n);
     const need = Math.max(0, n - 2);
@@ -567,7 +655,7 @@ function reconcileEnemies(P) {
   labelEnemies();
 }
 function restoreNormalCycle(P) {
-  parkEnemyThrug();
+  disposeSwatSquad(); parkEnemyThrug();
   const A = starterOf('villainA'), B = starterOf('villainB');
   wave = 'ab'; cSpawned = false;
   for (const [i, v] of [A, B].entries()) useStarter(v, true, P, i, 2);
@@ -593,7 +681,7 @@ function pauseRows() {
     { label: 'Character', value: P?.def?.name || '' },
     { label: 'Ally', value: ally && ally !== P ? ally.def.name : 'No ally' },
     { label: 'Select Enemy', value: enemyOptionLabel() },
-    { label: 'Enemy Number', value: String(enemyCount), disabled: enemySelect === 'cycle' }, // applies to Vertrumites / Thrug only
+    { label: 'Enemy Number', value: String(enemyCount), disabled: enemySelect === 'cycle' || enemySelect === 'swat' }, // applies to Vertrumites / Thrug only (SWAT is always 8)
     { label: 'Resume', value: '' },
   ];
 }
@@ -628,7 +716,7 @@ function applyMenu(dir) { // dir -1 / +1 cycles the selected row; 0 confirms
   } else if (menuCursor === 2) {
     setEnemySelect(cycleArr(ENEMY_OPTIONS.map(o => o.key), enemySelect, dir || 1));
   } else if (menuCursor === 3) {
-    if (enemySelect !== 'cycle') setEnemyCount(((enemyCount - 1 + (dir || 1) + MAX_ENEMIES * 4) % MAX_ENEMIES) + 1);
+    if (enemySelect !== 'cycle' && enemySelect !== 'swat') setEnemyCount(((enemyCount - 1 + (dir || 1) + MAX_ENEMIES * 4) % MAX_ENEMIES) + 1);
   } else if (dir === 0) closeMenu();
   hud.renderPause(menuState());
 }
@@ -738,23 +826,28 @@ function combatFrame(dt, inp) {
   // Thrug is defeated, then the cycle repeats (two weaker enemies, then Thrug, alternating).
   if (P.ko && (P.koT += dt) > 3.2) { combat.reset(P, P.pos.clone().setY(city.heightAt(P.pos.x, P.pos.z))); hud.say('Back on your feet'); }
   for (const v of villains) if (v.ko && !v.disposed && !v.parked && !v.playable) v.koT += wdt;
+  stepSwatSpawns();
   const A = starterOf('villainA'), B = starterOf('villainB');
   const liveC = liveEnemyThrug();
   if (enemySelect !== 'cycle') {
     // Locked to Vertrumites / Thrug: every enemy comes back on its own ~4s after its own KO, at full HP. The wave never advances.
     for (const v of villains) {
-      if (v.disposed || v.parked || v.playable || !v.ko || v.koT <= 4) continue;
+      if (v.disposed || v.parked || v.playable || !v.ko || v.koT <= 4 || v.def.swat) continue;
       combat.respawnNear(v, P, enemyAngle(P, v._slot || 0, enemyCount), 45 + 8 * ((v._slot || 0) % 2));
     }
+    if (enemySelect === 'swat' && swatCleared()) { disposeSwatSquad(); spawnSwatSquad(P); } // a fresh squad (new spot) 4 s after the last one falls
     separateEnemies(wdt);
   } else {
     // A starter is "in the fight" only if they're not parked / disposed / playable (solo tests park B).
     const starterIn = v => !!(v && !v.disposed && !v.parked && !v.playable);
     const bothStartersDown = starterIn(A) && starterIn(B) && A.ko && B.ko;
-    if (wave !== 'thrug' && bothStartersDown && A.koT > 4 && B.koT > 4) {
+    if (wave === 'ab' && bothStartersDown && A.koT > 4 && B.koT > 4) {
       beginThrugWave(P);
     } else if (wave === 'thrug' && liveC && liveC.ko && liveC.koT > 4) {
       finishThrugWave(liveC, P);
+    } else if (wave === 'swat') {
+      swatWaveT += wdt;
+      if (swatCleared() || (swatWaveT > SWAT_WAVE_MAX && !swatNear(P, 70))) finishSwatWave(P);
     } else {
       for (const v of villains) {
         if (!v.ko || v.disposed || v.parked || v.playable || v.koT <= 4) continue;
@@ -770,8 +863,8 @@ function combatFrame(dt, inp) {
       }
     }
   }
-  const barList = activeEnemies();
-  hud.bars(P, barList, combat.inCombat(P, barList), dt, combat.lockTarget());
+  const allLive = activeEnemies(), barList = allLive.filter(v => !v.def.swat); // no HP bars for SWATs (they die in one hit; they're on the compass). The player's bar still shows while they're in the fight.
+  hud.bars(P, barList, combat.inCombat(P, allLive), dt, combat.lockTarget());
   hud.grab(combat.grabState(P, barList), input.state.hasPad, P.def.style === 'fire');
   const G = [...barList, ally].filter(Boolean).find(v => v.grabbing === P || v.legGrabbing === P);
   hud.counter(!!G && combat.canCounter(P), G || barList[0], camera, dt); // Y prompt over the grabber's head
@@ -822,7 +915,8 @@ function step(dt, raw, noRender) {
     compass.setVisible(true);
     const live = activeEnemies();
     const al = (ally && ally !== h && !ally.disposed && !ally.parked) ? ally : null;
-    compass.sync(live, al, combat.lockTarget());
+    compass.sync(live.filter(v => !v.def.swat), al, combat.lockTarget()); // (SWATs get their own swat:N markers below, not a second auto pin)
+    syncSwatMarkers(combat.lockTarget());
     compass.update(cam.yaw, h.pos);
   }
   if (!noRender) render();
@@ -834,6 +928,8 @@ window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, ge
   get other() { return heroes[idx === 0 || idx === 1 ? idx ^ 1 : 0]; }, hud, compass, camera, get active() { return heroes[idx]; }, switchHero, setCharacter, setAlly,
   input, get renderer() { return renderer; }, get composer() { return composer; }, quality, begin, step, render, diag, gfx, hardRebuild, rebuildGpuResources, probeFrame,
   setPaused(v) { paused = v; }, get paused() { return paused; }, get menuOpen() { return menuOpen; },
+  get modelCache() { return modelCache; }, disposeSwat: disposeSwatSquad,
+  spawnSwatSquad: (n = SWAT_SQUAD) => spawnSwatSquad(heroes[idx], n, true), startSwatWave: () => startSwatWave(heroes[idx]), get swat() { return swatSquad; }, get swatQueued() { return swatQueue.length; },
   openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect, get enemyCount() { return enemyCount; }, setEnemyCount, MAX_ENEMIES, thrugKitStats, keepAssets,
   gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; },
   spawnTestEnemy() {

@@ -184,7 +184,12 @@ export const HERO_DEFS = {
     villain: true, hp: 3000, punchPower: 1.5, flyPitch: 1.48, flyHand: 'villainC', thumbTuck: [0.5, 0.3, 0, 0], // flyPitch 1.48: face-down, level
     color: '#d02030', scaleRig: true, tornado: true, flightBoomScale: 1.65, tornadoBoomScale: 2.2, grabSpeed: 3,
     flyPose: 'villainC', flyClip: 'fly_villain3_armsdown', flyClipCruiseOnly: true, flyBones: null,
-    bodyMorph: { thrug_muscle: 1 }, bodyBones: null }, // modest Thrug-only body morph in villain_a_skinned.glb (Villain A keeps weight 0)
+    bodyMorph: { thrug_muscle: 1 }, bodyBones: null }, // modest Thrug-only body morph in villain_a_skinned.glb (Villain A keeps weight 0)  // SWAT grunt (model by Gideon, /workspace/gideon/swat): a basic human. Villain A's skeleton, bone names and clips with its own
+  // low-poly mesh (4.4k tris LOD0 / 1.9k LOD1, one material, one 512 texture shared by every clone). Authored on the 1.83 m rig;
+  // scaleRig shrinks it to 1.73 m. On foot only (the AI never flies), punch only (combat.swatInput), 1 HP, his punches do no damage,
+  // and mass 3 means he is shoved a third as far as the other enemies. run / sprint are human speeds (the AI gets x1.09: ~9.3 / 12 m/s).
+  swat: { name: 'SWAT', height: 1.73, build: centurionModel, run: 8.5, sprint: 11, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 60, mass: 3,
+    villain: true, swat: true, hp: 1, flyPitch: 0.8, flyHand: 'fist', color: '#ff3b3a', scaleRig: true, thumbTuck: [0.5, 0.3, 0, 0] },
 };
 export const PLAYABLE = ['tiger', 'centurion'];
 export const VILLAINS = ['villainA', 'villainB'];
@@ -231,13 +236,14 @@ const lerpAng = (a, b, t) => { let d = ((b - a + Math.PI) % (Math.PI * 2) + Math
 
 // ---------- game-ready GLB models ----------
 // Rigged + animated heroes (skeleton, skinned body/cape LOD0+LOD1, mohawk on the head bone, 12 clips).
-const SKINNED_FILES = { tiger: './assets/tiger_skinned.glb', centurion: './assets/cent_skinned.glb', villainA: './assets/villain_a_skinned.glb', villainB: './assets/villain_b_skinned.glb' };
+const SKINNED_FILES = { tiger: './assets/tiger_skinned.glb', centurion: './assets/cent_skinned.glb', villainA: './assets/villain_a_skinned.glb', villainB: './assets/villain_b_skinned.glb', swat: './assets/swat_skinned.glb' };
 // Older unrigged LOD models: only loaded if the rigged file fails (or with ?legacy in the URL).
 const MODEL_FILES = {
   tiger: [0, 1, 2].map(i => `./assets/tiger_game_lod${i}_meshopt.glb`),
   centurion: [0, 1, 2].map(i => `./assets/cent_game_lod${i}_meshopt.glb`),
   villainA: [0, 1, 2].map(i => `./assets/cent_game_lod${i}_meshopt.glb`), // (no static fallback of their own: Centurion's)
   villainB: [0, 1, 2].map(i => `./assets/cent_game_lod${i}_meshopt.glb`),
+  swat: [], // (rigged GLB only: no static fallback; the squad just doesn't spawn if it fails to load)
 };
 
 function prepareMeshes(root) {

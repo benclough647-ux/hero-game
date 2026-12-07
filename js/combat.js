@@ -44,6 +44,10 @@ export const VILLAIN_ATK = {
   punchSpeed: 400, punchMax: 140, punchTurn: 32, punchRange: 32, punchMin: 6,
   grabRange: 22, grabMin: 3, tackleRange: 48, tackleMin: 6,
 };
+// SWAT grunts (Ben): basic humans. On foot, punch only, 1 HP (heroes.js def), their punches do zero damage and only shove,
+// and they are shoved a third as far as other enemies (def.mass 3). Short wind-up with no yellow warning (they can't hurt you), a short
+// step-in instead of the villains' lunge, at most `maxPunchers` swinging at once, `gap` s between swings, a ~`reach` m punch.
+export const SWAT = { telegraph: 0.45, lunge: { speed: 15, max: 4, turn: 10 }, reach: 3.2, maxPunchers: 3, gap: 0.3, think0: 0.35, think1: 0.8, chance: 0.6, shove: 5, sep: 2.4, stand: 2.3 };
 export function chooseVillainAttack(r = Math.random()) {
   if (r < VILLAIN_ATK.grab) return 'grab';
   if (r < VILLAIN_ATK.grab + VILLAIN_ATK.punch) return 'punch';
@@ -326,7 +330,7 @@ export class Combat {
   evadesIncoming(P) {
     const win = DODGE.iframes + DODGE.after, wr = this.wRate > 1e-3 ? this.wRate : 1;
     for (const e of this.enemies) {
-      const a = e.action; if (!a || a.done || e.ko || e.ragdoll || e.grabbing) continue;
+      const a = e.action; if (!a || a.done || e.ko || e.ragdoll || e.grabbing || e.def.swat) continue; // (a dodge only counts against a real villain attack)
       if (a.mode && a.mode !== 'drive') continue;
       const kind = a.kind || a.type; if (kind !== 'punch' && kind !== 'grab' && kind !== 'tackle') continue;
       if (a.target && a.target !== P) continue;
@@ -415,8 +419,9 @@ export class Combat {
     const villainAtk = h !== this.player && !!h.def.villain && !h.playable && (kind === 'punch' || kind === 'grab' || kind === 'tackle');
     if (villainAtk) {
       // 1.2 s world-time wind-up: warning on now, the lunge / charge starts later so the hit lands at impactAt
-      const act = h.action; act.warn = true; act.telegraph = VILLAIN_ATK.telegraph; act.telegraphDur = VILLAIN_ATK.telegraph;
-      act.impactAt = this.wt + VILLAIN_ATK.telegraph; act.dur = VILLAIN_ATK.telegraph + MOVES[move].dur; act.pending = kind === 'punch' ? 'dash' : 'launch'; act.swingT = 0;
+      const tel = h.def.swat ? SWAT.telegraph : VILLAIN_ATK.telegraph; // SWAT: short wind-up, no yellow warning (harmless)
+      const act = h.action; act.warn = !h.def.swat; act.telegraph = tel; act.telegraphDur = tel;
+      act.impactAt = this.wt + tel; act.dur = tel + MOVES[move].dur; act.pending = kind === 'punch' ? 'dash' : 'launch'; act.swingT = 0;
       return true;
     }
     if (move === 'tackle') { h.action.carryDir = h.aim.clone(); h.action.carrySpeed = h.mv.tackleSpeed * 1.25;
@@ -426,12 +431,12 @@ export class Combat {
     return true;
   }
   // villain punches use a much bigger, faster lunge than the player (player DASH is unchanged)
-  dashParams(h) { return h === this.player || !h?.def?.villain ? DASH : { ...DASH, speed: VILLAIN_ATK.punchSpeed, max: VILLAIN_ATK.punchMax, softTurn: VILLAIN_ATK.punchTurn }; }
+  dashParams(h) { if (h?.def?.swat) return { ...DASH, speed: SWAT.lunge.speed, max: SWAT.lunge.max, softTurn: SWAT.lunge.turn }; return h === this.player || !h?.def?.villain ? DASH : { ...DASH, speed: VILLAIN_ATK.punchSpeed, max: VILLAIN_ATK.punchMax, softTurn: VILLAIN_ATK.punchTurn }; }
   // punch lunge: dash at very high speed toward the target (stop just short of it) or a short way forward
   startDash(h, target) {
     const D = this.dashParams(h);
     let dist = D.free;
-    if (target) { const to = this.chest(target, t1).sub(this.chest(h, t2)); const d = to.length(); h.aim.copy(to.divideScalar(d || 1)); dist = clamp(d - D.stop, 0, D.max); }
+    if (target) { const to = this.chest(target, t1).sub(this.chest(h, t2)); const d = to.length(); h.aim.copy(to.divideScalar(d || 1)); this.swatLevel(h); dist = clamp(d - D.stop, 0, D.max); }
     else if (h.state === 'ground') { h.aim.y = 0; if (h.aim.lengthSq() < 1e-4) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); }
     if (dist < 0.8) { h.vel.addScaledVector(h.aim, 10); return; } // already in reach: plain punch
     const act = h.action;
@@ -452,7 +457,7 @@ export class Combat {
     if (tgt) { // home in; villains snap to the player's current position (strong tracking), the player still leads a moving target
       const to = this.chest(tgt, t1).sub(this.chest(a, t2)); const d = to.length();
       if (a === this.player) to.addScaledVector(tgt.vel, clamp(d / D.speed, 0, 0.4) * D.lead);
-      const dl = to.length(); if (dl > 1e-3) { to.divideScalar(dl); if (act.soft && a === this.player) a.aim.lerp(to, Math.min(1, dt * D.softTurn)).normalize(); else a.aim.copy(to); }
+      const dl = to.length(); if (dl > 1e-3) { to.divideScalar(dl); if (act.soft && a === this.player) a.aim.lerp(to, Math.min(1, dt * D.softTurn)).normalize(); else a.aim.copy(to); this.swatLevel(a); }
       if (d < D.stop + 0.3) ds.left = 0; else { ds.cap = (d - D.stop) / dt; ds.left = Math.min(D.max - ds.trav, d - D.stop); } // range budget (no teleport)
     } else ds.cap = Math.max(0, ds.left) / dt;
     const fire = a.def.style === 'fire', P = fire ? this.fx.fire : this.fx.spark, c0 = fire ? this.cFire0 : this.cGold0, c1 = fire ? this.cFire1 : this.cGold1;
@@ -470,7 +475,7 @@ export class Combat {
     const tgt = !act.dodged && act.target && !act.target.ko ? act.target : null;
     if (tgt) {
       const to = this.chest(tgt, t1).sub(this.chest(a, t2)); const d = to.length();
-      if (d > 1e-3) { to.divideScalar(d); a.aim.copy(to); } // snap to current position (no lag)
+      if (d > 1e-3) { to.divideScalar(d); a.aim.copy(to); this.swatLevel(a); } // snap to current position (no lag)
     }
     a.vel.multiplyScalar(Math.exp(-dt * 5));
     const remain = act.impactAt - this.wt; act.telegraph = Math.max(0, remain);
@@ -526,12 +531,13 @@ export class Combat {
   damage(target, amount, attacker, kind, extra = {}) {
     if (target.ko) return 0;
     if (target.invulnT > 0) { this.stats.hits.push({ t: this.t, kind: 'blocked', amount: 0, target: target.key, attacker: attacker?.key, by: kind }); return 0; }
+    if (attacker?.def?.swat && !target.def?.swat) { this.stats.hits.push({ t: this.t, kind: 'swatPunch', amount: 0, target: target.key, attacker: attacker.key, by: kind }); return 0; } // SWAT: no damage to anyone
     const enemyC = this.isEnemyThrug(attacker);
     if (enemyC) amount *= C_ENEMY_DMG.mul;
     amount = Math.round(clamp(amount, 1, (extra.cap ?? 60) * (enemyC ? C_ENEMY_DMG.mul : 1)));
     target.hp = Math.max(0, target.hp - amount); target.lastHitT = this.t; this.lastCombat = this.t;
     this.stats.hits.push({ t: this.t, kind, amount, target: target.key, attacker: attacker?.key, ...extra });
-    if (target.hp <= 0) this.knockOut(target, extra);
+    if (target.hp <= 0) { if (target.def?.swat) this.swatBlood(target, attacker); this.knockOut(target, extra); }
     return amount;
   }
   // knockback goes exactly along `dir` (plus an optional explicit `up`, 0 by default): no forced lift, so a hit aimed down
@@ -567,13 +573,13 @@ export class Combat {
     if (heal) this.healPlayerOnKill(h);
     if (extra.finisher) { this.hud?.say(`${h.def.name} is down!`); return; } // posed on the fist until the toss
     if (!h.ragdoll) { h.vel.y = Math.max(h.vel.y, 8); this.startRagdoll(h, 7); }
-    this.hud?.say(`${h.def.name} is down!`);
+    if (!h.def.swat) this.hud?.say(`${h.def.name} is down!`); // (a squad of 8 would spam the toast)
   }
   // Killing an enemy (A, B or Thrug — including a finisher, a throw, or an ally's kill) refills
   // the player-controlled hero to full HP. The HUD bars read player.hp each frame.
   shouldHealPlayerOnKill(h) {
     if (!h || h === this.player || h === this.ally || h.playable || h.parked || h.disposed) return false;
-    return !!h.def?.villain;
+    return !!h.def?.villain && !h.def?.swat; // (SWAT grunts do no damage, so killing them doesn't refill you)
   }
   healPlayerOnKill(src) {
     const P = this.player; if (!P || P.ko || P.disposed) return;
@@ -1400,7 +1406,7 @@ export class Combat {
   }
   // Player finisher: punch (or a finishing counter except Villain C's spin-launch) vs a target at <= 10% HP, or a hit that would kill them.
   wouldFinish(a, b, dmg) {
-    if (!a || !b || a !== this.player || b.ko || b.disposed || b.playable) return false;
+    if (!a || !b || a !== this.player || b.ko || b.disposed || b.playable || b.def?.swat) return false; // (a 1 HP SWAT is just knocked down, no impale)
     const need = Math.max(1, dmg);
     return b.hp <= b.maxHp * FINISHER.hpFrac || need >= b.hp;
   }
@@ -1457,6 +1463,7 @@ export class Combat {
     if (b.ko || d > reach) return false;
     if (b.dodgeUntil > this.t && b.invulnT > 0) { if (!a.action?.dodgeLogged) { if (a.action) a.action.dodgeLogged = true; this.stats.hits.push({ t: this.t, kind: 'dodged', amount: 0, target: b.key, attacker: a.key }); } return false; } // dodging: whiff
     to.normalize(); if (to.dot(a.aim) < 0.25 && d > 2.2) return false;
+    if (a.def.swat) return this.swatHit(a, b, to, cb);
     const rel = t4.copy(a.vel).sub(b.vel).dot(to);
     const act = a.action; // a dash punch: count ~30% of the dash plus the momentum you already had (not the full 170 m/s ram)
     const dbase = act?.dashed ? act.dashPre + DASH.speed * 0.3 : 0; // (lunge hits mid-dash would otherwise count the full 230 m/s)
@@ -1785,7 +1792,7 @@ export class Combat {
     if (this.wt - this.coord.lastAtk < VILLAIN_AI.gap) return false;
     // don't overlap 1.2 s telegraphs / lunges (the indicator should be readable as one attack)
     for (const e of this.enemies) {
-      if (e === ai || e.ko) continue;
+      if (e === ai || e.ko || e.def.swat) continue;
       const a = e.action; if (!a) continue;
       if (a.warn || a.pending || a.telegraph > 0) return false;
       if (a.type === 'punch' && !a.done) return false;
@@ -1807,6 +1814,7 @@ export class Combat {
     return (v.vel.x * dx + v.vel.y * dy + v.vel.z * dz) / (sp * dl) > PURSUIT.fleeDot;
   }
   aiInput(dt, ai, player) {
+    if (ai.def.swat) return this.swatInput(dt, ai, player);
     const B = this.brainOf(ai); B.t += dt;
     const inp = { moveX: 0, moveY: 0, jump: false, jumpPressed: false, jumpReleased: false, boost: 0, descend: 0, cancelPressed: false };
     B.legCd -= dt;
@@ -1920,6 +1928,60 @@ export class Combat {
       // (villains have no beams / roar; Tiger / Centurion allies already handled blast above)
     }
     return inp;
+  }
+
+  // ---------- SWAT grunts ----------
+  swatLevel(h) { if (h.def.swat && h.aim.y > 0.2) { h.aim.y = 0.2; h.aim.normalize(); } } // punches stay level: he never hops up at you
+  swatPunchers() { let n = 0; for (const e of this.enemies) if (e.def.swat && !e.ko && e.action?.type === 'punch' && !e.action.done) n++; return n; }
+  // AI: run at the target on foot, stop at arm's length, throw short punches (a few at a time). No flight, grabs, tackles, specials.
+  swatInput(dt, ai, player) {
+    const B = this.brainOf(ai); B.t += dt;
+    const inp = { moveX: 0, moveY: 0, jump: false, jumpPressed: false, jumpReleased: false, boost: 0, descend: 0, cancelPressed: false };
+    const c = ai.aiCam;
+    if (ai.ko || ai.ragdoll || ai.grabbedBy || ai.legGrabbedBy || ai.grabbing || ai.legGrabbing || this.aiOff) return inp;
+    if (ai.state === 'fly') ai.state = 'air'; // never flies: anything that lifts him just drops him
+    const me = this.chest(ai, V()), tgt = this.chest(player, V()), to = tgt.sub(me), d = to.length();
+    const flat = V(to.x, 0, to.z), fd = flat.length(); if (fd > 1e-3) flat.divideScalar(fd); else flat.set(Math.sin(ai.yaw), 0, Math.cos(ai.yaw));
+    c.flatForward.copy(flat); c.right.set(-flat.z, 0, flat.x); c.yawFacing = Math.atan2(flat.x, flat.z); c.forward.copy(flat);
+    if (ai.action && (ai.action.pending || ai.action.telegraph > 0)) { if (!ai.action.dodged) ai.aim.copy(to.divideScalar(d || 1)); this.swatLevel(ai); return inp; } // wind-up: face the target, hold still
+    if (ai.state !== 'ground' || player.ko) return inp;
+    inp.moveY = fd > SWAT.stand ? 1 : 0; inp.boost = fd > 45 ? 1 : 0; // human run, a faster sprint across the map
+    B.strafeT -= dt; if (B.strafeT < 0) { B.strafe = Math.random() < 0.5 ? 1 : -1; B.strafeT = 1.2 + Math.random() * 2; }
+    let side = fd < 14 ? B.strafe * 0.35 : 0;
+    for (const o of this.enemies) { // spread out round the target instead of stacking on one spot
+      if (o === ai || o.ko || !o.def.swat) continue;
+      const dx = ai.pos.x - o.pos.x, dz = ai.pos.z - o.pos.z, sd = Math.hypot(dx, dz);
+      if (sd < SWAT.sep && sd > 1e-3) side += clamp((dx * c.right.x + dz * c.right.z) / sd + (Math.random() - 0.5) * 0.4, -1, 1) * (1 - sd / SWAT.sep) * 1.5;
+    }
+    // stuck on a building / corner while still far from the target: sidestep along it for a moment
+    B.pT = (B.pT || 0) + dt;
+    if (B.pT > 0.6) { const moved = Math.hypot(ai.pos.x - (B.px ?? ai.pos.x), ai.pos.z - (B.pz ?? ai.pos.z)); B.px = ai.pos.x; B.pz = ai.pos.z; B.pT = 0;
+      if (inp.moveY > 0 && fd > 6 && moved < 1.2) { B.detour = B.strafe || 1; B.detourT = 1.1; } }
+    if ((B.detourT || 0) > 0) { B.detourT -= dt; side = B.detour; inp.moveY = 0.5; }
+    inp.moveX = clamp(side, -1, 1);
+    const wl = Math.hypot(inp.moveX, inp.moveY); if (wl > 1) { inp.moveX /= wl; inp.moveY /= wl; } // (a diagonal must not out-run the straight line)
+    B.think -= dt;
+    if (B.think <= 0 && d <= SWAT.reach + 0.6) {
+      B.think = SWAT.think0 + Math.random() * (SWAT.think1 - SWAT.think0);
+      if (this.canAct(ai) && ai.cd.punch <= 0 && !player.grabbedBy && !player.legGrabbedBy && Math.random() < SWAT.chance
+        && this.swatPunchers() < SWAT.maxPunchers && this.wt - (this.coord.swatLast ?? -9) >= SWAT.gap) {
+        if (this.start(ai, 'punch', to.divideScalar(d || 1), player)) this.coord.swatLast = this.wt;
+      }
+    }
+    return inp;
+  }
+  // a SWAT punch connecting: no damage (damage() refuses it), no stagger, just a small shove and a thud
+  swatHit(a, b, to, cb) {
+    this.damage(b, 0, a, 'punch');
+    b.vel.x += to.x * SWAT.shove; b.vel.z += to.z * SWAT.shove;
+    this.punchSfx(0.25, a, b);
+    this.burst(cb.clone().addScaledVector(to, -0.4), a, 8, 5);
+    return 1;
+  }
+  // killed SWAT: a small blood spray from the chest, away from the attacker (effects.blood: a 260-particle pool + a ground stain)
+  swatBlood(h, att) {
+    const dir = V(0, 0.6, 0); if (att && att !== h) { dir.x = h.pos.x - att.pos.x; dir.z = h.pos.z - att.pos.z; dir.y = 0; if (dir.lengthSq() > 1e-4) dir.normalize(); dir.y = 0.6; }
+    this.fx.blood?.(this.chest(h, V()), dir);
   }
 
   // Villain / ally focus: villains sometimes peel off onto the ally (hysteresis so they don't flicker).
