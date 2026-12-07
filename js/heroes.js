@@ -1221,6 +1221,8 @@ export class Hero {
   get modeLabel() { return { ground: 'On foot', air: 'Airborne', fly: this.def.style === 'fire' ? 'Fire flight' : 'Flying' }[this.state] + (this.superSpeed ? ' – SUPER SPEED' : '') + (this.charge > 0 ? ' – charging leap' : ''); }
 
   update(dt, inp, cam, city) {
+    if (!this._prevPos) this._prevPos = this.pos.clone();
+    else this._prevPos.copy(this.pos);
     const d = this.mv, fire = d.style === 'fire'; this.t += dt;
     const stun = this.knockT > 0; if (stun) { this.knockT -= dt; inp = NO_INP; }
     else if ((this.grabbing && !this.action?.ram) || this.action?.type === 'counter') inp = NO_INP; // counter: scripted; choke hold / drive: the stick and B pick grab options instead (combat.chokeStep)
@@ -1374,6 +1376,12 @@ export class Hero {
     const dir = V().addScaledVector(cam.forward, inp.moveY).addScaledVector(cam.right, inp.moveX);
     dir.y += (inp.jump ? 1 : 0) - inp.descend;
     const len = Math.min(1, dir.length()); if (len > 0) dir.normalize();
+    // lock-on ram home (combat.planRamHome): pull the wish direction toward the locked target while approaching
+    if (this.isPlayer && Hero.ramPlanner) Hero.ramPlanner(this);
+    if (this.ramHome && len > 0 && this.ramHome.lengthSq() > 1e-6) {
+      dir.lerp(this.ramHome, 1 - Math.exp(-dt * (this.ramHomeTurn || 18)));
+      if (dir.lengthSq() > 1e-8) dir.normalize();
+    }
     if (this.superSpeed) { if (len < 0.2) { if ((this.superIdle += dt) > 0.35) this.endSuper(); } else this.superIdle = 0; }
     if (this.def.villain) { // boost kicked in (rising edge, moving, cooldown): sonic boom
       this.boomCd = Math.max(0, (this.boomCd || 0) - dt);
@@ -1385,6 +1393,8 @@ export class Hero {
     const tgt = dir.multiplyScalar(spd);
     const a = Math.min(1, dt * d.flyAccel * (len > 0 ? (this.superSpeed ? 0.8 : 1) : 0.8));
     this.vel.lerp(tgt, a);
+    // flyAccel alone cannot turn at top / super speed in time; close the remaining heading error while ram-homing
+    if (this.ramHome && len > 0) this.vel.lerp(tgt, 1 - Math.exp(-dt * (this.ramHomeTurn || 18)));
     if (d.style === 'fire' && len === 0) this.vel.y -= 2 * dt;
   }
   animate(dt, hs) {

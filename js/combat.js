@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { PLAYER_GRAB } from './heroes.js';
+import { PLAYER_GRAB, Hero } from './heroes.js';
 import { whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx, sonicBoomSound } from './audio.js';
 // Combat: the player (Tiger or Centurion) vs two computer-controlled villains at once (coordinated: one grab at a time,
 // staggered attacks), beams (Tiger roar blast / Centurion eye beam) for the player and for those two as an AI ally,
@@ -7,7 +7,7 @@ import { whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorl
 // procedural ragdoll with building/ground collisions, KO + respawn, and the AI opponent.
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 const GRAV = 32, CHEST = 1.15;
-const t1 = V(), t2 = V(), t3 = V(), t4 = V(), t5 = V();
+const t1 = V(), t2 = V(), t3 = V(), t4 = V(), t5 = V(), t6 = V(), t7 = V();
 const clamp = THREE.MathUtils.clamp;
 // lock-on: range to acquire, distance / KO time that breaks it
 export const LOCK = { range: 520, lose: 800, loseT: 1.0, koT: 1.5 };
@@ -25,7 +25,10 @@ export const LOCKSW = { dead: 0.3, flick: 0.72, cd: 0.35, ease: 0.6 };
 // flying ram (Ben): fly into a villain at full flight speed (>= minSpeed) without pressing grab: impact boom, and they're
 // carried ahead of your chest along your flight (no hand grip) until you slow down (< stopK x the impact speed), turn
 // more than ~turnDeg away, hit something (wall smash) or maxT runs out; then they're flung on along the carry
-export const RAM = { minSpeed: 80, aheadDot: 0.5, closeSpeed: 40, r: 2.4, stopK: 0.45, turnDot: 0.64, maxT: 1.5, minT: 0.1 };
+export const RAM = { minSpeed: 80, aheadDot: 0.5, closeSpeed: 40, r: 2.4, stopK: 0.45, turnDot: 0.64, maxT: 1.5, minT: 0.1,
+  // lock-on flight: home toward the locked target while approaching (flyAccel alone cannot turn at 300–700 m/s),
+  // and a slightly larger swept catch so a top-speed pass cannot tunnel through. No assist when flying away or sideways.
+  lockR: 4.4, lockTurn: 32, lockLead: 0.45, lockCloseTurn: 100 };
 export const DODGE = { cd: 0.6, dist: 12, dur: 0.15, iframes: 0.3, slowT: 1.75, bonus: 1.2, tap: 0.14, after: 0.25 };
 // choke grab, A: super-fast face-first slam into the ground. Lift `lift` m, then dive at base speed accelerating at `accel`
 // (impact speed = sqrt(base^2 + 2*accel*height) + carried speed); crater / dust / damage scale with that momentum.
@@ -194,6 +197,8 @@ export class Combat {
     this.flick = { armed: true, cd: 0, switches: 0 }; this.lockTgt = null; this.dodgeIn = { cd: 0, n: 0 }; this.counterWin = 0;
     this.bump = { lb: false, rb: false, lbT: 0, rbT: 0 }; this.wRate = 1;
     this.stats = { hits: [] }; // for automated tests
+    // flyUpdate calls this so ram-home is planned on the hero actually moving this frame (prepareInput's this.player can lag a swap)
+    Hero.ramPlanner = (h) => { if (h?.isPlayer) this.planRamHome(h); };
     // light-ray beam: additive HDR core + soft glow cylinder (bloom picks up the >1 colour)
     const g = new THREE.CylinderGeometry(1, 1, 1, 12, 1, true); g.translate(0, 0.5, 0); g.rotateX(Math.PI / 2);
     this.beamCore = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: new THREE.Color(9, 8, 5.5), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: true }));
@@ -287,6 +292,7 @@ export class Combat {
   // bumper tap / hold (locked on only). Called once per frame, before the player moves so a locked-on bumper tap
   // doesn't also apply a sliver of boost / descend.
   prepareInput(dt, inp) {
+    this.planRamHome(this.player);
     if (!inp) return;
     const B = this.bump, tap = DODGE.tap;
     if (!this.lockOn) { B.lb = B.rb = false; return; }
@@ -749,21 +755,61 @@ export class Combat {
     if (act.t >= act.dur && !a.grabbing) a.action = null;
   }
   // ---------- flying ram ----------
+  // Locked-on high-speed flight: steer the player's velocity toward the locked target (with a short lead)
+  // only while they are flying at it, not away or sideways. Applied in Hero.flyUpdate via ramHome / ramHomeTurn.
+  planRamHome(P) {
+    if (P) { P.ramHome = null; }
+    if (!P || P.state !== 'fly' || P.ko || P.grabbing || P.legGrabbedBy || P.dodge) return;
+    if (P.action && !P.action.ram) return;
+    const tgt = this.lockTarget(); if (!tgt || tgt.ko) return;
+    const sp = P.vel.length(); if (sp < RAM.minSpeed * 0.7) return;
+    const to = this.chest(tgt, t1).sub(this.chest(P, t2)); const dist = to.length();
+    if (dist < 0.4 || dist > LOCK.range) return;
+    to.divideScalar(dist);
+    const closing = P.vel.dot(to) / sp;
+    const miss = dist * Math.sqrt(Math.max(0, 1 - closing * closing));
+    // in the approach cone, or still closing on a near pass (keeps the steer through the last metres)
+    if (!(closing >= RAM.aheadDot || (closing > 0.15 && miss < 16))) return;
+    const tti = Math.min(RAM.lockLead, dist / Math.max(sp, 1));
+    const aim = t3.copy(tgt.pos).setY(tgt.pos.y + CHEST * tgt.def.height / 1.83).addScaledVector(tgt.vel, tti);
+    aim.sub(t4.copy(P.pos).setY(P.pos.y + CHEST * P.def.height / 1.83));
+    const al = aim.length(); if (al < 1e-4) return;
+    aim.divideScalar(al);
+    if (aim.dot(P.vel) / sp < (closing > 0.15 ? 0.15 : RAM.aheadDot)) return;
+    P.ramHome = aim.clone();
+    const eta = dist / Math.max(sp, 1);
+    // at 400–700 m/s there are only a few frames left in the last 40 m: snap harder the closer we are
+    P.ramHomeTurn = eta < 0.18 ? 220 : eta < 0.45 ? RAM.lockCloseTurn : RAM.lockTurn;
+  }
   ramCheck(dt, P, enemies) {
     this.ramCd = Math.max(0, (this.ramCd || 0) - dt);
     if (this.ramCd > 0 || P.state !== 'fly' || !this.canAct(P) || P.grabbing || P.legGrabbedBy || P.dodge) return;
     const sp = P.vel.length(); if (sp < RAM.minSpeed) return;
+    const lock = this.lockTarget();
+    const hy = CHEST * P.def.height / 1.83;
+    const c1 = this.chest(P, t1);
+    // use the real start-of-frame chest, not vel*dt, so a mid-frame accel / collision cannot skip the target
+    const c0 = P._prevPos ? t5.set(P._prevPos.x, P._prevPos.y + hy, P._prevPos.z) : t5.copy(c1).addScaledVector(P.vel, -dt);
     for (const v of enemies) {
       if (v.ko || v.grabbedBy || v.slammedBy || v.invulnT > 0 || v.legGrabbing) continue;
-      const cb = this.chest(v, t2), c1 = this.chest(P, t1), rel = t3.copy(P.vel).sub(v.vel).multiplyScalar(dt), L = rel.length(), c0 = t4.copy(c1).sub(rel);
-      let d; if (L > 1e-4) { const s = clamp(t1.copy(cb).sub(c0).dot(rel) / (L * L), 0, 1); d = c0.addScaledVector(rel, s).distanceTo(cb); } else d = c1.distanceTo(cb);
-      if (d >= RAM.r) continue;
-      // only a ram when YOU fly into them: they're ahead along your flight and you're closing fast (not a villain catching you from behind)
-      const to = t4.copy(cb).sub(this.chest(P, t1)).add(rel); const tl = to.length(); if (tl > 1e-3) { to.divideScalar(tl);
-        if (to.dot(P.vel) / sp < RAM.aheadDot || t3.copy(P.vel).sub(v.vel).dot(to) < RAM.closeSpeed) continue; }
+      const vy = CHEST * v.def.height / 1.83;
+      const cb1 = this.chest(v, t2);
+      const cb0 = v._prevPos ? t6.set(v._prevPos.x, v._prevPos.y + vy, v._prevPos.z) : t6.copy(cb1).addScaledVector(v.vel, -dt);
+      // relative swept segment of the two chests this frame
+      const rel = t3.copy(c1).sub(c0).sub(t7.copy(cb1).sub(cb0)); const L = rel.length();
+      let d;
+      if (L > 1e-4) { const w0 = t4.copy(c0).sub(cb0); const s = clamp(-w0.dot(rel) / (L * L), 0, 1); d = w0.addScaledVector(rel, s).length(); }
+      else d = c1.distanceTo(cb1);
+      const r = lock === v ? RAM.lockR : RAM.r;
+      if (d >= r) continue;
+      // only a ram when YOU fly into them: they're ahead along your flight at the start of the sweep and you're closing fast
+      // (not flying away / sideways, and not a villain catching you from behind)
+      const to = t4.copy(cb0).sub(c0); const tl = to.length(); if (tl > 1e-3) { to.divideScalar(tl);
+        if (to.dot(P.vel) / sp < RAM.aheadDot || t7.copy(P.vel).sub(v.vel).dot(to) < RAM.closeSpeed) continue; }
       this.startRam(P, v, sp); return;
     }
   }
+
   startRam(P, v, sp) {
     const dir = P.vel.clone().normalize();
     P.action = { type: 'tackle', t: 0, dur: MOVES.tackle.dur, done: false, target: v, ram: true, mode: 'drive', grabT: 0, carryDir: dir.clone(), ramDir0: dir.clone(), carrySpeed: sp, ramSpeed: sp };
@@ -1992,6 +2038,8 @@ export class Combat {
     if (h.legGrabbing) this.releaseLeg(h); if (h.legGrabbedBy) this.releaseLeg(h.legGrabbedBy);
     h.endSuper?.(); h.endSprint?.(); h.ko = false; h.hp = h.maxHp; h._recoverRoll = null; h._recoverT = 0; h._recoverTried = false; h.ragdoll = null; h.grabbedBy = null; h.grabbing = null; this.clearWarn(h); h.action = null; h.knockT = 0; h.landT = 0; h.legAlpha = undefined;
     if (p) h.pos.copy(p); h.vel.set(0, 0, 0); h.rig.body.rotation.set(0, 0, 0); h.state = h.pos.y > 0.5 ? 'air' : 'ground';
+    if (h._prevPos) h._prevPos.copy(h.pos); else h._prevPos = h.pos.clone();
+    h.ramHome = null;
   }
   inCombat(player, enemies) {
     if (!Array.isArray(enemies)) enemies = [enemies];
