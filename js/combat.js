@@ -809,7 +809,6 @@ export class Combat {
       this.startRam(P, v, sp); return;
     }
   }
-
   startRam(P, v, sp) {
     const dir = P.vel.clone().normalize();
     P.action = { type: 'tackle', t: 0, dur: MOVES.tackle.dur, done: false, target: v, ram: true, mode: 'drive', grabT: 0, carryDir: dir.clone(), ramDir0: dir.clone(), carrySpeed: sp, ramSpeed: sp };
@@ -839,7 +838,7 @@ export class Combat {
     }
     const rel = t1.copy(a.vel).sub(b.vel).length();
     act.warn = false; act.done = true;
-    this.damage(b, 8 + 0.1 * rel, a, 'tackle', { speed: rel, body: true });
+    this.damage(b, 8 + 0.1 * rel, a, 'tackle', { speed: rel, body: true, rescue: !!act.rescue });
     const dir = a.aim.clone(); if (Math.abs(dir.y) < 0.12) { dir.y = 0; dir.normalize(); }
     this.knockback(b, dir, 90 + 0.45 * rel, 0.08, true, 11);
     const hp = this.chest(b, V());
@@ -1928,12 +1927,99 @@ export class Combat {
     }
     return B.prey || P;
   }
+  // The enemy currently holding the player in a choke or a leg grab (if any).
+  playerHolder(p) {
+    if (!p || p.ko) return null;
+    const g = p.grabbedBy;
+    if (g && g.grabbing === p && !g.ko && !g.disposed && g !== this.ally) return g;
+    const L = p.legGrabbedBy;
+    if (L && L.legGrabbing === p && !L.ko && !L.disposed && L !== this.ally) return L;
+    return null;
+  }
+  // Drop the ally's current hold / attack so they can start a rescue charge.
+  abortAllyAttack(ally) {
+    if (!ally) return;
+    if (ally.grabbing) this.releaseGrab(ally);
+    if (ally.legGrabbing) this.releaseLeg(ally);
+    this.clearWarn(ally);
+    ally.action = null;
+  }
+  // Ally rescue: drop whatever they were doing and charge the enemy holding the player.
+  // Flyers take off and flight-tackle; ground-only allies (no forceFly) use a ground charge.
+  // Bypasses grabBusy / attack-stagger so the grab itself does not block the rescue.
+  // A body tackle (kind='tackle') knocks the grabber; startRagdoll releases the hold.
+  allyRescueInput(dt, ally, player, grabber) {
+    const B = this.brainOf(ally);
+    B.rescue = true;
+    const act = ally.action;
+    const rescuing = !!(act && act.rescue && act.type === 'tackle' && act.kind === 'tackle' && act.target === grabber && !act.mode && !act.ram);
+    if (act && !rescuing) this.abortAllyAttack(ally);
+
+    const inp = { moveX: 0, moveY: 0, jump: false, jumpPressed: false, jumpReleased: false, boost: 0, descend: 0, cancelPressed: false };
+    const c = ally.aiCam || (ally.aiCam = { forward: V(0, 0, 1), flatForward: V(0, 0, 1), right: V(-1, 0, 0), yawFacing: 0 });
+    const me = this.chest(ally, V()), tgt = this.chest(grabber, V());
+    const to = tgt.clone().sub(me); const d = to.length();
+    const dir = d > 1e-3 ? to.divideScalar(d) : V(Math.sin(ally.yaw), 0, Math.cos(ally.yaw));
+    const flat = V(dir.x, 0, dir.z); const fd = flat.length();
+    if (fd > 1e-3) flat.divideScalar(fd); else flat.set(Math.sin(ally.yaw), 0, Math.cos(ally.yaw));
+    c.flatForward.copy(flat); c.right.set(-flat.z, 0, flat.x); c.yawFacing = Math.atan2(flat.x, flat.z);
+
+    const canFly = typeof ally.forceFly === 'function';
+    const grabberAir = grabber.state !== 'ground' || grabber.pos.y > 3 || player.pos.y > 3;
+    if (canFly && (grabberAir || fd > 14 || ally.state === 'fly')) {
+      if (ally.state === 'ground' && !ally.action) ally.forceFly();
+    }
+
+    // Far out, fly high enough to clear rooftops on the approach; the charge itself aims at the grabber.
+    const aimAt = tgt.clone();
+    if (ally.state === 'fly' && d > 28 && !rescuing) aimAt.y = Math.max(aimAt.y + 10, ally.pos.y, 55);
+    const gvec = aimAt.sub(me); const gl = gvec.length();
+    const flyDir = gl > 1e-3 ? gvec.divideScalar(gl) : dir;
+
+    if (ally.state === 'fly') {
+      c.forward.copy(rescuing ? dir : flyDir);
+      inp.moveY = 1; inp.boost = d > 6 ? 1 : 0;
+    } else {
+      c.forward.copy(flat);
+      inp.moveY = 1; inp.boost = d > 5 ? 1 : 0;
+      if (!ally.superSprint && fd > 36 && !ally.action) inp.superPressed = true;
+    }
+    if (dir.lengthSq() > 1e-6) ally.aim.copy(dir);
+
+    if (!ally.action && !ally.ko && !ally.ragdoll && !ally.grabbedBy && !ally.legGrabbedBy) {
+      // Rescue charges launch hard, so start from further out than a normal AI poke.
+      const range = 140;
+      if (d <= range) {
+        ally.cd.tackle = 0;
+        if (this.start(ally, 'tackle', dir, grabber) && ally.action) {
+          ally.action.rescue = true;
+          const eta = d / Math.max(ally.mv.tackleSpeed * 0.6, 80);
+          ally.action.dur = Math.max(ally.action.dur, eta + 0.8, 1.6);
+          this.stats.hits.push({ t: this.t, kind: 'allyRescue', amount: 0, target: grabber.key, attacker: ally.key });
+          this.coord.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ally.key, type: 'rescue' });
+          if (this.coord.starts.length > 80) this.coord.starts.shift();
+        }
+      }
+    }
+    return inp;
+  }
+
   // Ally AI: reuse the villain thinker, but hunt the nearest live villain and stay close to the player.
   // Tiger / Centurion roll blast / grab / punch (ALLY_ATK); Thrug keeps the villain mix (no beams).
+  // If the player is held, the ally drops their current fight and body-tackles the grabber to break the hold.
   allyInput(dt, ally, player) {
+    const B = this.brainOf(ally);
+    if (!this.aiOff && !ally.ko && !ally.ragdoll && !ally.grabbedBy && !ally.legGrabbedBy) {
+      const holder = this.playerHolder(player);
+      if (holder) return this.allyRescueInput(dt, ally, player, holder);
+      const act = ally.action;
+      if (act?.rescue && act.type === 'tackle' && act.target && !act.target.ko && !act.mode && !act.ram) {
+        return this.allyRescueInput(dt, ally, player, act.target);
+      }
+    }
+    if (B.rescue) { B.rescue = false; B.think = 0.15 + Math.random() * 0.2; }
     const live = this.alive().filter(e => e !== ally && !e.disposed);
     const foe = live.length ? live.reduce((b, e) => ally.pos.distanceTo(e.pos) < ally.pos.distanceTo(b.pos) ? e : b, live[0]) : null;
-    this.brainOf(ally);
     if (!foe) {
       // no villains: fly alongside the player
       const inp = { moveX: 0, moveY: 0, jump: false, jumpPressed: false, jumpReleased: false, boost: 0, descend: 0, cancelPressed: false };
