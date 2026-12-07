@@ -83,6 +83,13 @@ Hero.onBoom = (p, pushR, src, scale) => { // playable C: a larger flight-wake pu
 combat.enemies = villains; combat.player = heroes[idx]; for (const v of villains) combat.brainOf(v); // one AI brain each (A leads first)
 const NOINP = { moveX: 0, moveY: 0, lookX: 0, lookY: 0, boost: 0, descend: 0 };
 let modelCache = null, villainC = null, cSpawned = false, cUnlocked = false, ally = null, wave = 'ab'; // 'ab' | 'thrug' — alternating cycle
+let enemySelect = 'cycle'; // 'cycle' | 'villainA' | 'villainB' | 'villainC' — pause-menu Select Enemy (cycle is the default A+B then Thrug)
+const ENEMY_OPTIONS = [
+  { key: 'cycle', label: 'Normal cycle' },
+  { key: 'villainA', label: 'Villain A' },
+  { key: 'villainB', label: 'Villain B' },
+  { key: 'villainC', label: 'Thrug' },
+];
 let menuOpen = false, pausedByMenu = false, menuCursor = 0, menuRepeat = 0, menuStick = 0;
 
 // post-processing: HDR render -> subtle bloom -> ACES tone map + sRGB
@@ -348,17 +355,71 @@ function unlockVillainC(C) {
   hud.say('Thrug is now playable — Menu / Esc to switch');
 }
 function activeEnemies() { return villains.filter(v => !v.disposed && !v.parked && !v.playable); }
-function menuState() {
+function enemyOptionLabel(key = enemySelect) {
+  return ENEMY_OPTIONS.find(o => o.key === key)?.label || 'Normal cycle';
+}
+function starterOf(key) { return villains.find(v => v.key === key && !v._waveClone && !v.disposed); }
+function liveEnemyThrug() { return villains.find(v => v.key === 'villainC' && !v.disposed && !v.parked && !v.playable); }
+// Park or dispose every enemy Thrug (wave clones are disposed; the canonical body is made playable and parked).
+function parkEnemyThrug() {
+  for (const v of villains) {
+    if (!v || v.disposed || v.key !== 'villainC' || v.playable || v === heroes[idx] || v === ally) continue;
+    if (v._waveClone) {
+      const keep = sourceAssets();
+      if (villainC?.rig?.root) collectAssets(villainC.rig.root, keep.geos, keep.texs);
+      v.disposeInstance({ keepGeometry: keep.geos, keepTextures: keep.texs });
+    } else { v.playable = true; parkOut(v); }
+  }
+  cSpawned = false;
+}
+function bringStarter(v, P) {
+  if (!v || v.disposed) return;
+  v.playable = false;
+  if (v.parked || v.visibleFlag === false) {
+    v.parked = false; v.setVisible(true);
+    combat.respawnNear(v, P);
+  } else v.parked = false;
+}
+// Single-enemy mode always uses a wave clone for Thrug so the canonical body stays selectable as character / ally.
+function ensureSelectedEnemy(P) {
+  if (enemySelect === 'cycle') return;
+  const A = starterOf('villainA'), B = starterOf('villainB');
+  if (enemySelect === 'villainA') { parkEnemyThrug(); parkOut(B); bringStarter(A, P); wave = 'ab'; }
+  else if (enemySelect === 'villainB') { parkEnemyThrug(); parkOut(A); bringStarter(B, P); wave = 'ab'; }
+  else if (enemySelect === 'villainC') {
+    parkOut(A); parkOut(B);
+    let live = liveEnemyThrug();
+    if (live && !live._waveClone) { live.playable = true; parkOut(live); live = null; }
+    if (!live) spawnEnemyThrugClone(P);
+    wave = 'thrug'; cSpawned = true;
+  }
+}
+function restoreNormalCycle(P) {
+  parkEnemyThrug();
+  const A = starterOf('villainA'), B = starterOf('villainB');
+  wave = 'ab'; cSpawned = false;
+  for (const v of [A, B]) bringStarter(v, P);
+  hud.say('Normal cycle');
+}
+function setEnemySelect(key) {
+  if (!key || !ENEMY_OPTIONS.some(o => o.key === key)) return;
+  if (key === enemySelect) return;
+  enemySelect = key;
   const P = heroes[idx];
-  return {
-    cursor: menuCursor,
-    rows: [
-      { label: 'Character', value: P?.def?.name || '' },
-      { label: 'Ally', value: ally && ally !== P ? ally.def.name : 'No ally' },
-      { label: 'Resume', value: '' },
-    ],
-    note: '',
-  };
+  if (key === 'cycle') restoreNormalCycle(P);
+  else { ensureSelectedEnemy(P); hud.say('Enemy: ' + enemyOptionLabel(key)); }
+}
+function pauseRows() {
+  const P = heroes[idx];
+  return [
+    { label: 'Character', value: P?.def?.name || '' },
+    { label: 'Ally', value: ally && ally !== P ? ally.def.name : 'No ally' },
+    { label: 'Select Enemy', value: enemyOptionLabel() },
+    { label: 'Resume', value: '' },
+  ];
+}
+function menuState() {
+  return { cursor: menuCursor, rows: pauseRows(), note: '' };
 }
 function openMenu() {
   if (!started) return;
@@ -383,6 +444,8 @@ function applyMenu(dir) { // dir -1 / +1 cycles the selected row; 0 confirms
     const cur = ally && ally !== P ? ally : null;
     const next = cycleArr(allies, cur, dir || 1);
     setAlly(next ? next.key : null);
+  } else if (menuCursor === 2) {
+    setEnemySelect(cycleArr(ENEMY_OPTIONS.map(o => o.key), enemySelect, dir || 1));
   } else if (dir === 0) closeMenu();
   hud.renderPause(menuState());
 }
@@ -396,8 +459,9 @@ function handleMenuNav(dt, inp) {
     else if (stickX > 0.6) { right = true; menuRepeat = 0.22; }
     else if (stickX < -0.6) { left = true; menuRepeat = 0.22; }
   }
-  if (up) { menuCursor = (menuCursor + 2) % 3; hud.renderPause(menuState()); }
-  if (down) { menuCursor = (menuCursor + 1) % 3; hud.renderPause(menuState()); }
+  const nRows = pauseRows().length;
+  if (up) { menuCursor = (menuCursor + nRows - 1) % nRows; hud.renderPause(menuState()); }
+  if (down) { menuCursor = (menuCursor + 1) % nRows; hud.renderPause(menuState()); }
   if (left) applyMenu(-1);
   if (right) applyMenu(1);
   if (inp.jumpPressed) applyMenu(0);
@@ -475,26 +539,37 @@ function combatFrame(dt, inp) {
   // Thrug is defeated, then the cycle repeats (two weaker enemies, then Thrug, alternating).
   if (P.ko && (P.koT += dt) > 3.2) { combat.reset(P, P.pos.clone().setY(city.heightAt(P.pos.x, P.pos.z))); hud.say('Back on your feet'); }
   for (const v of villains) if (v.ko && !v.disposed && !v.parked && !v.playable) v.koT += wdt;
-  const A = villains.find(v => v.key === 'villainA'), B = villains.find(v => v.key === 'villainB');
-  const liveC = villains.find(v => v.key === 'villainC' && !v.disposed && !v.parked && !v.playable);
-  // A starter is "in the fight" only if they're not parked / disposed / playable (solo tests park B).
-  const starterIn = v => !!(v && !v.disposed && !v.parked && !v.playable);
-  const bothStartersDown = starterIn(A) && starterIn(B) && A.ko && B.ko;
-  if (wave !== 'thrug' && bothStartersDown && A.koT > 4 && B.koT > 4) {
-    beginThrugWave(P);
-  } else if (wave === 'thrug' && liveC && liveC.ko && liveC.koT > 4) {
-    finishThrugWave(liveC, P);
+  const A = starterOf('villainA'), B = starterOf('villainB');
+  const liveC = liveEnemyThrug();
+  if (enemySelect !== 'cycle') {
+    // Locked to one enemy: after the usual 4s they come back alone, at full HP. Never advance the wave.
+    if (enemySelect === 'villainC') {
+      if (liveC && liveC.ko && liveC.koT > 4) combat.respawnNear(liveC, P);
+      else if (!liveC) spawnEnemyThrugClone(P);
+    } else {
+      const v = enemySelect === 'villainA' ? A : B;
+      if (v && !v.parked && !v.playable && !v.disposed && v.ko && v.koT > 4) combat.respawnNear(v, P);
+    }
   } else {
-    for (const v of villains) {
-      if (!v.ko || v.disposed || v.parked || v.playable || v.koT <= 4) continue;
-      if (v.key === 'villainA' || v.key === 'villainB') {
-        // A downed starter stays down while the other starter is still in the fight (and while both
-        // wait for Thrug). Previously each respawned 4s after their own KO, so unless both fell within
-        // 4s of each other the first came back and Thrug never spawned. Only a lone starter (the
-        // other parked / disposed, e.g. solo tests) still respawns on their own.
-        const other = v === A ? B : A;
-        if (bothStartersDown || starterIn(other)) continue;
-        combat.respawnNear(v, P);
+    // A starter is "in the fight" only if they're not parked / disposed / playable (solo tests park B).
+    const starterIn = v => !!(v && !v.disposed && !v.parked && !v.playable);
+    const bothStartersDown = starterIn(A) && starterIn(B) && A.ko && B.ko;
+    if (wave !== 'thrug' && bothStartersDown && A.koT > 4 && B.koT > 4) {
+      beginThrugWave(P);
+    } else if (wave === 'thrug' && liveC && liveC.ko && liveC.koT > 4) {
+      finishThrugWave(liveC, P);
+    } else {
+      for (const v of villains) {
+        if (!v.ko || v.disposed || v.parked || v.playable || v.koT <= 4) continue;
+        if (v.key === 'villainA' || v.key === 'villainB') {
+          // A downed starter stays down while the other starter is still in the fight (and while both
+          // wait for Thrug). Previously each respawned 4s after their own KO, so unless both fell within
+          // 4s of each other the first came back and Thrug never spawned. Only a lone starter (the
+          // other parked / disposed, e.g. solo tests) still respawns on their own.
+          const other = v === A ? B : A;
+          if (bothStartersDown || starterIn(other)) continue;
+          combat.respawnNear(v, P);
+        }
       }
     }
   }
@@ -546,7 +621,7 @@ window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, ge
   get other() { return heroes[idx === 0 || idx === 1 ? idx ^ 1 : 0]; }, hud, camera, get active() { return heroes[idx]; }, switchHero, setCharacter, setAlly,
   input, renderer, quality, begin, step, render,
   setPaused(v) { paused = v; }, get paused() { return paused; }, get menuOpen() { return menuOpen; },
-  openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; },
+  openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect,
   gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; },
   spawnTestEnemy() {
     if (!modelCache?.villainA?.skinned) return null;
