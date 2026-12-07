@@ -171,7 +171,7 @@ export const HERO_DEFS = {
     capeColor: 0xb01010, style: 'fire' },
   centurion: { name: 'CENTURION', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0,
     clavLift: 0 }, // shoulder layer: corr_* morph targets in cent_skinned.glb are always driven; clavLift = optional clavicle lift (0 = off, try 0.3)
-  // the two villains (computer-controlled only, never playable): Centurion's rig + moves, no beams / roar / specials,
+  // the two villains (enemies; main.js also makes a dedicated playable Villain A character / Villain B ally): Centurion's rig + moves, no beams / roar / specials,
   // 700 HP each, flying in Ben's reference pose (chest leading, body ~46 deg from vertical, arms swept back)
   villainA: { name: 'VILLAIN A', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0,
     villain: true, hp: 700, flyPitch: 0.8, flyHand: 'spread', color: '#d8dce4', thumbTuck: [0.5, 0.3, 0, 0] },
@@ -1887,9 +1887,10 @@ export class Hero {
   }
   // Flight wind: Centurion or Thrug, only when you are the hero being controlled (Hero.audioHero / combat.player).
   // Reuses Centurion's synthesised windSound; volume + pitch follow flight speed.
-  // Ally or enemy Thrug, Tiger, and villains A/B stay silent, like every other non-player flyer.
+  // Ally or enemy Thrug, Tiger, and villains A/B stay silent, like every other non-player flyer. Playable Villain A / B
+  // (the dedicated _playableVert bodies) get the same wind when you control them; enemy A / B never do.
   usesFlightWind() {
-    return this.visibleFlag && this.def.style !== 'fire' && (this.key === 'centurion' || this.key === 'villainC');
+    return this.visibleFlag && this.def.style !== 'fire' && (this.key === 'centurion' || this.key === 'villainC' || !!this._playableVert);
   }
   windAudio(fly) {
     // isPlayer !== false is a safety net so a stale audioHero after a swap cannot let ally/enemy Thrug drive the loop.

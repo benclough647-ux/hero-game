@@ -306,10 +306,13 @@ preloadHeroModels((p, url) => {
   }
   preparePlayableThrug();
   prepareBlackFeud();
+  preparePlayableVertrumites();
   markReady(fallback);
 }).catch(err => {
   console.warn('Hero model preload failed, using primitives', err);
   preparePlayableThrug();
+  prepareBlackFeud();
+  preparePlayableVertrumites();
   markReady(true);
 });
 
@@ -317,14 +320,14 @@ preloadHeroModels((p, url) => {
 // No-arg switchHero still toggles Tiger <-> Centurion so existing tests keep working. Thrug is playable
 // from the start (character and ally); pass a key (or use the menu) to switch to him. While the
 // canonical Thrug is the current wave enemy, he is left out of the roster so you can't swap into him.
-function playableRoster() {
-  return heroes.filter(h => !h.disposed && h.playable !== false && (h.key !== 'villainC' || cUnlocked));
+function playableRoster(role) { // role: 'character' | 'ally' | undefined (both); playable Vertrumites are role-limited (playableAs)
+  return heroes.filter(h => !h.disposed && h.playable !== false && (h.key !== 'villainC' || cUnlocked) && (!role || !h.playableAs || h.playableAs.includes(role)));
 }
 function switchHero(toKey) {
   const a = heroes[idx];
   let b = null;
-  if (toKey) b = playableRoster().find(h => h.key === toKey);
-  else if (a?.key === 'villainC' || a?.key === 'blackFeud') b = heroes[0];
+  if (toKey) b = playableRoster('character').find(h => h.key === toKey);
+  else if (idx > 1) b = heroes[0]; // Thrug / Black Feud / a playable Vertrumite: debug Tab / Q goes back to Tiger
   else b = heroes[idx ^ 1];
   if (!b || b === a) return;
   if (a.grabbing) combat.releaseGrab(a); if (a.legGrabbing) combat.releaseLeg(a);
@@ -346,7 +349,7 @@ function setAlly(key) {
   const P = heroes[idx];
   if (ally && ally !== P) { ally.setVisible(false); ally.parked = true; ally.silence?.(); }
   if (!key) { ally = null; combat.ally = null; hud.say('No ally'); return; }
-  const h = playableRoster().find(x => x.key === key);
+  const h = playableRoster('ally').find(x => x.key === key);
   if (!h || h === P) { ally = null; combat.ally = null; return; }
   ally = h; h.parked = false; h.isPlayer = false; h.playable = h.key === 'villainC' ? true : h.playable;
   combat.ally = h; combat.brainOf(h);
@@ -455,6 +458,35 @@ function preparePlayableThrug() {
   combat.brainOf(C);
   villainC = C; cUnlocked = true;
   return C;
+}
+// Vertrumites playable (t-Dec7): Villain A as a selectable Character, Villain B as a selectable Ally (VERT_PLAYABLE).
+// Each is its own dedicated body: a SkeletonUtils clone of the loaded A / B source (shared geometry, textures and
+// materials, same look and clips), kept in heroes / everyone but never in villains. So the wave starters A and B (and
+// any extra Vertrumites) are always separate instances — the enemy you fight is never the body you or your ally use,
+// the same no-sharing rule as Thrug's wave clone. Moveset is the villain kit (punch, grab / tackle, flight, sonic boom,
+// no beams) run through the player / ally paths like playable Thrug: playable = true, so no 1.2 s telegraph and no
+// enemy-only tuning; 3000 HP like every playable hero.
+const VERT_PLAYABLE = { villainA: ['character'], villainB: ['ally'] }; // add 'ally' / 'character' to open a slot
+const playableVerts = {};
+function preparePlayableVertrumites() {
+  for (const [key, roles] of Object.entries(VERT_PLAYABLE)) {
+    if (playableVerts[key] && !playableVerts[key].disposed) continue;
+    const src = modelCache?.[key]?.skinned;
+    const h = new Hero(key, scene, fx);
+    h.def = { ...h.def, hp: heroes[0].maxHp }; h.hp = h.maxHp = heroes[0].maxHp; // playable heroes have 3000 HP; enemy A / B keep 700
+    if (src) {
+      h.adoptModels({ skinned: cloneSkinnedGltf(src) });
+      h.setQuality?.(quality.preset);
+      if (gpuProfile.safe) eachTexture(h.rig.root, t => capTexture(t, gpuProfile.texCap));
+      noShadows(h.rig.root);
+    }
+    h.isPlayer = false; h.playable = true; h.playableAs = roles; h._playableVert = true; h.parked = true; h.ko = false; h.setVisible(false);
+    if (!everyone.includes(h)) everyone.push(h);
+    if (!heroes.includes(h)) heroes.push(h);
+    combat.brainOf(h);
+    playableVerts[key] = h;
+  }
+  if (window.__game && !('playableVerts' in window.__game)) Object.defineProperty(window.__game, 'playableVerts', { get: () => playableVerts }); // test hook
 }
 function spawnVillainC(P) {
   if (!modelCache?.villainA?.skinned) return null;
@@ -772,7 +804,7 @@ function cycleArr(arr, cur, dir) {
   return arr[(i + dir + arr.length * 8) % arr.length];
 }
 function applyMenu(dir) { // dir -1 / +1 cycles the selected row; 0 confirms
-  const P = heroes[idx], chars = playableRoster(), allies = [null, ...chars.filter(h => h !== P && !(enemySelect === 'tiger' && h.key === 'tiger'))]; // (Enemy Tiger: the real Tiger is not offered as an ally)
+  const P = heroes[idx], chars = playableRoster('character'), allies = [null, ...playableRoster('ally').filter(h => h !== P && !(enemySelect === 'tiger' && h.key === 'tiger'))]; // (Enemy Tiger: the real Tiger is not offered as an ally)
   if (menuCursor === 0) {
     const next = cycleArr(chars, P, dir || 1); if (next && next !== P) switchHero(next.key);
   } else if (menuCursor === 1) {
