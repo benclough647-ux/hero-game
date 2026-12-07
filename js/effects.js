@@ -1,7 +1,9 @@
 import * as THREE from 'three';
+import { guardCanvas, guarded } from './texguard.js';
 import { Destruction } from './destruction.js';
 // Pooled particle systems (HDR fire for bloom, dust puffs) + expanding shockwave rings.
-function softTexture(kind) {
+function softTexture(kind) { return guarded(() => softTexture0(kind)); }
+function softTexture0(kind) {
   const c = document.createElement('canvas'); c.width = c.height = 64; const g = c.getContext('2d', { willReadFrequently: true });
   const gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
   if (kind === 'fire') { gr.addColorStop(0, '#fff'); gr.addColorStop(0.25, 'rgba(255,255,255,.75)'); gr.addColorStop(1, 'rgba(255,255,255,0)'); }
@@ -42,7 +44,8 @@ export class Particles {
     this.points.geometry.attributes.position.needsUpdate = true; this.points.geometry.attributes.color.needsUpdate = true;
   }
 }
-function crackTexture() {
+function crackTexture() { return guarded(crackTexture0); }
+function crackTexture0() {
   const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d', { willReadFrequently: true });
   const gr = g.createRadialGradient(64, 64, 4, 64, 64, 62); gr.addColorStop(0, 'rgba(0,0,0,.85)'); gr.addColorStop(0.45, 'rgba(10,8,6,.5)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
   g.fillStyle = gr; g.fillRect(0, 0, 128, 128); g.strokeStyle = 'rgba(0,0,0,.95)'; g.lineCap = 'round';
@@ -52,7 +55,8 @@ function crackTexture() {
 }
 const V = new THREE.Vector3(), P = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0);
 // vapour-cone texture: bright, streaky rim fading towards the apex (cone uv.y: 0 = rim, 1 = apex)
-function vaporTexture() {
+function vaporTexture() { return guarded(vaporTexture0); }
+function vaporTexture0() {
   const c = document.createElement('canvas'); c.width = 256; c.height = 128; const g = c.getContext('2d', { willReadFrequently: true });
   for (let x = 0; x < 256; x++) { const n = 0.55 + 0.45 * Math.random();
     const gr = g.createLinearGradient(0, 128, 0, 0); gr.addColorStop(0, `rgba(255,255,255,${0.95 * n})`); gr.addColorStop(0.25, `rgba(255,255,255,${0.55 * n})`); gr.addColorStop(1, 'rgba(255,255,255,0)');

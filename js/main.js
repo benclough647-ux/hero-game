@@ -16,11 +16,20 @@ import { ThirdPersonCamera } from './camera.js';
 import { HUD } from './hud.js';
 import { QualityManager } from './quality.js';
 import { Combat, DODGE } from './combat.js';
+import { Diag, estimateTextureMemory } from './diag.js';
+import { verifyCanvasTextures, restamp } from './texguard.js';
 
-const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', preserveDrawingBuffer: /shot/.test(location.search) });
-renderer.setSize(innerWidth, innerHeight);
-renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 0.75;
-renderer.shadowMap.enabled = false; // no shadow maps at all (Xbox performance); lighting is sun + hemisphere + sky IBL
+const diag = new Diag();
+// The renderer can be rebuilt at runtime (hardRebuild below) if the WebGL context is lost and never comes back, so it is a let.
+function makeRenderer() {
+  const r = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', preserveDrawingBuffer: /shot/.test(location.search) });
+  r.setSize(innerWidth, innerHeight);
+  r.outputColorSpace = THREE.SRGBColorSpace; r.toneMapping = THREE.ACESFilmicToneMapping; r.toneMappingExposure = 0.75;
+  r.shadowMap.enabled = false; // no shadow maps at all (Xbox performance); lighting is sun + hemisphere + sky IBL
+  r.debug.onShaderError = (gl, program, vs, fs) => diag.error('shader compile/link failed');
+  return r;
+}
+let renderer = makeRenderer();
 document.body.prepend(renderer.domElement);
 
 // GPU profile. Xbox Edge (and weak-GPU Edge) runs out of GPU memory with the full hero texture set + HDR targets: the WebGL
@@ -43,7 +52,7 @@ function capTexture(t, cap) { // downscale an image texture to <= cap px (keeps 
   if (!w || !h || (w <= cap && h <= cap)) return;
   try {
     const s = cap / Math.max(w, h), c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w * s)); c.height = Math.max(1, Math.round(h * s));
-    c.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0, c.width, c.height); t.dispose(); t.image = c; t.needsUpdate = true; im.close?.();
+    c.getContext('2d', { willReadFrequently: true }).drawImage(im, 0, 0, c.width, c.height); t.dispose(); t.image = c; t.needsUpdate = true; restamp(t); im.close?.();
   } catch (e) { console.warn('texture cap failed', e); }
 }
 const TEX_KEYS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap', 'lightMap'];
@@ -93,14 +102,18 @@ const ENEMY_OPTIONS = [
 let menuOpen = false, pausedByMenu = false, menuCursor = 0, menuRepeat = 0, menuStick = 0;
 
 // post-processing: HDR render -> subtle bloom -> ACES tone map + sRGB
-const composer = new EffectComposer(renderer);
-composer.addPass(new RenderPass(scene, camera));
-const bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.22, 0.5, 1.0); composer.addPass(bloom);
-// a single NaN / Inf pixel (some GPUs: degenerate normal-map tangent frames, huge emissive in half float) is blurred by bloom
-// over the whole screen -> white-out. Drop non-finite texels and clamp HDR before the bloom chain.
-if (renderer.capabilities.isWebGL2) bloom.materialHighPassFilter.fragmentShader = bloom.materialHighPassFilter.fragmentShader.replace('vec4 texel = texture2D( tDiffuse, vUv );',
-  'vec4 texel = texture2D( tDiffuse, vUv ); if ( any( isnan( texel ) ) || any( isinf( texel ) ) ) texel = vec4( 0.0 ); texel = clamp( texel, 0.0, 64.0 );');
-composer.addPass(new OutputPass());
+let composer = null, bloom = null;
+function makeComposer() {
+  composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.22, 0.5, 1.0); composer.addPass(bloom);
+  // a single NaN / Inf pixel (some GPUs: degenerate normal-map tangent frames, huge emissive in half float) is blurred by bloom
+  // over the whole screen -> white-out. Drop non-finite texels and clamp HDR before the bloom chain.
+  if (renderer.capabilities.isWebGL2) bloom.materialHighPassFilter.fragmentShader = bloom.materialHighPassFilter.fragmentShader.replace('vec4 texel = texture2D( tDiffuse, vUv );',
+    'vec4 texel = texture2D( tDiffuse, vUv ); if ( any( isnan( texel ) ) || any( isinf( texel ) ) ) texel = vec4( 0.0 ); texel = clamp( texel, 0.0, 64.0 );');
+  composer.addPass(new OutputPass());
+}
+makeComposer();
 let usePost = true, view = 1700;
 function resize() {
   const p = quality ? quality.preset.pixel : 1; let pr = Math.min(devicePixelRatio, gpuProfile.safe ? 1 : 1.25) * p;
@@ -133,7 +146,6 @@ function setLoad(p, msg) {
 }
 const begin = () => { if (!assetsReady || started) return; started = true; start.style.display = 'none'; };
 start.addEventListener('click', () => { begin(); if (started) renderer.domElement.requestPointerLock?.(); });
-renderer.domElement.addEventListener('click', () => { if (started && !document.pointerLockElement) renderer.domElement.requestPointerLock?.(); });
 
 function markReady(usedFallback) {
   assetsReady = true;
@@ -155,19 +167,113 @@ function prewarm() {
     for (const [o, v] of shown) o.visible = v;
   } catch (e) { console.warn('prewarm failed', e); }
 }
-// WebGL context loss (GPU reset / out of memory on consoles): keep the page alive, then rebuild what has no CPU-side copy
-let contextLost = false, contextLosses = 0;
-renderer.domElement.addEventListener('webglcontextlost', e => { e.preventDefault(); contextLost = true; contextLosses++; console.warn('WebGL context lost'); }, false);
-renderer.domElement.addEventListener('webglcontextrestored', () => {
+// ---- WebGL safety net -------------------------------------------------------------------------------------------------
+// Context loss (GPU reset / out of memory on consoles): keep the page alive, then rebuild every GPU resource. three.js re-creates
+// its GL state on restore and re-uploads image textures / geometry from their CPU copies on first use; what it cannot restore is
+// (a) the sky IBL (a render target), (b) the post-processing targets, (c) canvas textures whose canvas was wiped, so those are
+// rebuilt here. If the context never comes back, or the first frames are blank, a brand-new renderer + canvas is created.
+let contextLost = false, contextLosses = 0, lostAt = 0, rebuilding = false, renderErrors = 0, frameNo = 0, blankStreak = 0, recoverStage = 0, lastProbe = 0;
+const gfx = { restores: 0, rebuilds: 0, blankFrames: 0, probes: 0, lastProbe: null, recoveries: [] };
+let canvasAbort = null;
+function attachCanvas() {
+  canvasAbort?.abort(); canvasAbort = new AbortController(); const sig = { signal: canvasAbort.signal }, cv = renderer.domElement;
+  cv.addEventListener('click', () => { if (started && !document.pointerLockElement) cv.requestPointerLock?.(); }, sig);
+  cv.addEventListener('webglcontextlost', e => { e.preventDefault(); onContextLost('event'); }, sig);
+  cv.addEventListener('webglcontextrestored', () => onContextRestored('event'), sig);
+}
+attachCanvas();
+function onContextLost(how) {
+  if (contextLost) return;
+  contextLost = true; contextLosses++; lostAt = performance.now(); diag.counts.lost++;
+  diag.event('lost', `${how}, #${contextLosses}, tex ${renderer.info.memory.textures}, geom ${renderer.info.memory.geometries}`, 'warn');
+  diag.note('Graphics context lost - recovering...', 0, true);
+}
+// Everything that lives only on the GPU, or has to be re-sent to it, after a context restore or a soft recovery
+function rebuildGpuResources(reason) {
+  const out = {};
+  out.canvas = verifyCanvasTextures(); if (out.canvas.wiped) { diag.counts.wiped += out.canvas.wiped; diag.event('wiped', `${out.canvas.wiped} canvas texture(s), ${out.canvas.redrawn} redrawn`, 'warn'); }
+  const fixed = city.repairTextures(); if (fixed) { out.ground = fixed; console.warn('redrew ' + fixed + ' wiped ground texture(s)'); } // (grass went black on Xbox)
+  const seen = new Set(), mats = new Set();
+  const visit = t => { if (!t || seen.has(t)) return; seen.add(t); if (t.isRenderTargetTexture || t.isCubeTexture) return; if (t.version > 0 || t.image) t.needsUpdate = true; };
+  scene.traverse(o => { for (const m of (o.material ? [].concat(o.material) : [])) { if (m) mats.add(m); } });
+  for (const m of mats) { for (const k of TEX_KEYS) visit(m[k]); if (m.uniforms) for (const u of Object.values(m.uniforms)) if (u?.value?.isTexture) visit(u.value); if (m.userData?.uThrugPartTex) visit(m.userData.uThrugPartTex); m.needsUpdate = true; }
+  out.textures = seen.size; out.materials = mats.size;
+  world.buildEnv(renderer); // the sky IBL lives only on the GPU: without it every surface renders dark
+  if (composer) for (const rt of [composer.renderTarget1, composer.renderTarget2]) rt.dispose();
+  return out;
+}
+function onContextRestored(how) {
+  if (!contextLost && how === 'event') { /* spurious restore event: still safe to rebuild */ }
+  contextLost = false; gfx.restores++;
   // (three.js has already re-created its GL state; image textures re-upload from their sources on first use)
-  contextLost = false; world.buildEnv(renderer); // the sky IBL lives only on the GPU: without it every surface renders dark
-  const fixed = city.repairTextures(); if (fixed) console.warn('redrew ' + fixed + ' wiped ground texture(s)'); // (grass went black on Xbox)
-  for (const rt of [composer.renderTarget1, composer.renderTarget2]) rt.dispose();
+  const r = rebuildGpuResources('restore');
   if (contextLosses >= 2 && quality.level > 0) { quality.auto = false; quality.level = 0; } // keeps losing it: drop to Low
   if (!quality.safe && contextLosses >= 1) { quality.safe = true; gpuProfile.safe = true; gpuProfile.texCap = 1024; } // first loss: switch to the safe profile
   quality.apply(quality.preset); prewarm();
+  blankStreak = 0; frameNo = Math.min(frameNo, 4); // re-check the first frames after a restore
+  diag.counts.restored++; diag.event('restored', `${how} after ${Math.round(performance.now() - lostAt)} ms; ${r.textures} tex, ${r.materials} mats, canvas wiped ${r.canvas.wiped}`);
+  diag.clearNote(); diag.note('Graphics restored', 4000);
   hud.say(`Graphics restored (${quality.preset.name})`); console.warn('WebGL context restored');
-}, false);
+}
+// last resort: new WebGLRenderer + new canvas (the old context is dropped). All GPU state is per-renderer, so everything re-uploads.
+function hardRebuild(reason) {
+  if (rebuilding) return false; rebuilding = true; gfx.rebuilds++; diag.counts.rebuilds++;
+  diag.event('rebuild', reason, 'warn'); diag.note('Graphics rebuild: ' + reason, 0, true);
+  const old = renderer, oldComposer = composer;
+  try {
+    const r = makeRenderer(); old.domElement.replaceWith(r.domElement);
+    canvasAbort?.abort(); renderer = r; attachCanvas();
+    try { oldComposer.renderTarget1.dispose(); oldComposer.renderTarget2.dispose(); } catch (e) {}
+    try { old.dispose(); old.forceContextLoss?.(); } catch (e) {}
+    makeComposer(); contextLost = false;
+    rebuildGpuResources('rebuild'); quality.apply(quality.preset); prewarm();
+    blankStreak = 0; frameNo = 0; diag.clearNote(); diag.note('Graphics rebuilt', 5000);
+    return true;
+  } catch (e) {
+    renderer = old; composer = oldComposer; diag.error('rebuild failed: ' + (e.message || e)); diag.clearNote(); return false;
+  } finally { rebuilding = false; }
+}
+// Is the frame we just drew blank (uniform white / black / transparent)? Samples 5 pixels straight from the drawing buffer.
+function probeFrame() {
+  try {
+    const gl = renderer.getContext(); if (gl.isContextLost() || renderer.getRenderTarget()) return null;
+    const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight, px = new Uint8Array(4), seen = [];
+    for (const [fx, fy] of [[0.5, 0.5], [0.25, 0.3], [0.75, 0.3], [0.3, 0.75], [0.7, 0.75]]) { gl.readPixels(Math.floor(w * fx), Math.floor(h * fy), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); seen.push([...px]); }
+    const err = gl.getError();
+    const same = seen.every(p => p.every((v, i) => Math.abs(v - seen[0][i]) <= 1)), p0 = seen[0];
+    const blank = same && (p0[3] === 0 || Math.min(p0[0], p0[1], p0[2]) >= 250 || Math.max(p0[0], p0[1], p0[2]) <= 1);
+    gfx.lastProbe = { blank, p0, err, frame: frameNo, seen };
+    return blank;
+  } catch (e) { return null; }
+}
+const PROBE_FRAMES = new Set([3, 8, 20, 45, 90, 180]);
+function afterRender() {
+  frameNo++;
+  if (!PROBE_FRAMES.has(frameNo) && frameNo % 1200 !== 0) return;
+  if (!assetsReady) return; gfx.probes++;
+  const blank = probeFrame(); if (blank === null) return;
+  if (!blank) { blankStreak = 0; return; }
+  blankStreak++; gfx.blankFrames++; diag.counts.blank++; diag.event('blank', `frame ${frameNo} (${gfx.lastProbe.p0.join(',')})`, 'warn');
+  if (blankStreak < 2) { frameNo = Math.max(0, frameNo - 4); return; } // look again a few frames later
+  blankStreak = 0; recoverStage++;
+  gfx.recoveries.push(recoverStage);
+  if (recoverStage === 1) { diag.note('Blank frame - rebuilding GPU resources', 5000); rebuildGpuResources('blank'); prewarm(); frameNo = 0; }
+  else if (recoverStage <= 3) hardRebuild('blank frame x' + recoverStage);
+  else diag.note('Graphics still blank - see F3 diagnostics', 0, true);
+}
+gfx.restartProbes = () => { frameNo = 0; blankStreak = 0; };
+function watchdog() { // runs every frame, also while rendering is skipped
+  const gl = renderer.getContext();
+  if (!contextLost && gl.isContextLost()) onContextLost('polled');          // the event never reached us
+  if (contextLost && !rebuilding && performance.now() - lostAt > 4000 && gfx.rebuilds < 3) { lostAt = performance.now(); hardRebuild('context not restored'); }
+}
+diag.provider = (() => { let cache = null, at = 0; return () => {
+  if (cache && performance.now() - at < 2000) return cache; at = performance.now();
+  const texs = new Set(); eachTexture(scene, t => texs.add(t)); if (scene.environment) texs.add(scene.environment);
+  const gl = renderer.getContext();
+  cache = { mem: renderer.info.memory, programs: renderer.info.programs?.length || 0, render: renderer.info.render, est: estimateTextureMemory(texs, [composer?.renderTarget1, composer?.renderTarget2, world.envRT]),
+    misc: `${gpuProfile.safe ? 'safe' : 'full'}${gpuProfile.xbox ? ' xbox' : ''} cap ${gpuProfile.texCap} maxTex ${gpuProfile.maxTex} px ${renderer.getPixelRatio().toFixed(2)} ${gl.drawingBufferWidth}x${gl.drawingBufferHeight} ${quality.preset.name}\n${gpuProfile.gpu.slice(0, 60)}` };
+  return cache; }; })();
 
 preloadHeroModels((p, url) => {
   const name = typeof url === 'string' ? url.split('/').pop() : '';
@@ -582,9 +688,17 @@ function combatFrame(dt, inp) {
 }
 const clock = new THREE.Clock();
 let paused = false;
-function render() { if (contextLost) return; if (usePost) composer.render(); else renderer.render(scene, camera); }
+function render() {
+  watchdog(); if (contextLost || rebuilding) return;
+  try { if (usePost) composer.render(); else renderer.render(scene, camera); renderErrors = 0; afterRender(); }
+  catch (e) { // a failed render (lost / out-of-memory GPU) must not kill the game loop: retry, then rebuild
+    renderErrors++; diag.error('render: ' + (e.message || e));
+    if (renderErrors === 3) { rebuildGpuResources('render errors'); prewarm(); } else if (renderErrors === 6) hardRebuild('render keeps failing');
+  }
+}
 function frame() {
   requestAnimationFrame(frame);
+  watchdog(); // context-loss watchdog also runs while paused / in the pause menu (no render happens there)
   if (paused && !menuOpen) return; // tests / setPaused: rAF idle; the pause menu still needs tick() for navigation
   tick(clock.getDelta());
 }
@@ -619,7 +733,7 @@ frame();
 window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, get enemy() { return villains[0]; }, get focus() { return combat.focus(heroes[idx], cam.forward); },
   solo(on = true) { const B = villains[1]; if (on) { combat.reset(B, heroes[idx].pos.clone().add(new THREE.Vector3(2500, 0, 2500)).setY(0)); B.parked = true; } else { B.parked = false; combat.respawnNear(B, heroes[idx]); } }, // tests: park villain B far away
   get other() { return heroes[idx === 0 || idx === 1 ? idx ^ 1 : 0]; }, hud, camera, get active() { return heroes[idx]; }, switchHero, setCharacter, setAlly,
-  input, renderer, quality, begin, step, render,
+  input, get renderer() { return renderer; }, get composer() { return composer; }, quality, begin, step, render, diag, gfx, hardRebuild, rebuildGpuResources, probeFrame,
   setPaused(v) { paused = v; }, get paused() { return paused; }, get menuOpen() { return menuOpen; },
   openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect,
   gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; },

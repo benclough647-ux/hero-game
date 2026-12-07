@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { guardCanvas, guarded } from './texguard.js';
 // Destructible-environment dressing: billowing dust plumes, physical debris chunks and persistent craters
 // (building-face dents and ground craters with rubble). Everything is pooled (no allocations / shader compiles
 // mid-fight); counts scale down on the Low quality preset.
@@ -60,7 +61,8 @@ class Plume {
   }
 }
 
-function craterTexture(ground) {
+function craterTexture(ground) { return guarded(() => craterTexture0(ground)); }
+function craterTexture0(ground) {
   const c = document.createElement('canvas'); c.width = c.height = 256; const g = c.getContext('2d', { willReadFrequently: true });
   const R = 128;
   // broken-in recess: dark core, shaded inner wall (lit from above-left), chipped bright rim, soot halo

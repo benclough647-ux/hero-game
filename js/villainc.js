@@ -2,6 +2,7 @@
 // unique suit look, scale-up, dispose helpers. Flight-pose hook lives on the Hero def
 // (see heroes.js): a later fly clip / flyBones drop-in can replace A's pose.
 import * as THREE from 'three';
+import { guardCanvas, guarded } from './texguard.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 
 const TEX_KEYS = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap', 'lightMap'];
@@ -86,7 +87,7 @@ function paintHead(tex) {
     }
   }
   ctx.putImageData(im, 0, 0);
-  return canvasTexture(canvas, tex);
+  return guardCanvas(canvasTexture(canvas, tex), () => paintHead(tex).image); // (redraws the head if the GPU wiped the canvas)
 }
 
 function partFromBone(name) {
@@ -406,7 +407,7 @@ function attachThrugDecals(scene, unique) {
   scene.traverse(o => { if (!skinned && o.isSkinnedMesh && o.skeleton) skinned = o; });
   if (!skinned) return;
 
-  const emblemMap = makeEmblemTexture();
+  const emblemMap = guarded(makeEmblemTexture);
   unique.push(emblemMap);
   const emblemMat = new THREE.MeshStandardMaterial({
     map: emblemMap, roughness: 0.38, metalness: 0.28, emissive: 0x222226, emissiveIntensity: 0.25,
