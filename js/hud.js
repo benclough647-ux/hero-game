@@ -8,7 +8,13 @@ export class HUD {
   bars(player, enemies, show, dt, lock = null) {
     if (!Array.isArray(enemies)) enemies = [enemies];
     if (!this.barEl) { const $ = id => document.getElementById(id); this.barEl = $('bars'); this.pBar = $('pBar'); this.pName = $('pName'); this.pHp = $('pHp'); this.op = 0;
-      this.eRows = [['eBox', 'eBar', 'eName', 'eHp'], ['eBox2', 'eBar2', 'eName2', 'eHp2']].map(([b, r, n, h]) => ({ box: $(b), bar: $(r), name: $(n), hp: $(h) })).filter(r => r.bar); }
+      const ids = [['eBox', 'eBar', 'eName', 'eHp'], ['eBox2', 'eBar2', 'eName2', 'eHp2']];
+      // Select Enemy can put up to 5 enemies in the fight: clone the second row for rows 3..5 (same look, stacked under the others)
+      const src = $('eBox2'), col = src && src.parentElement;
+      for (let k = 3; src && col && k <= 5; k++) { const c = src.cloneNode(true); c.id = 'eBox' + k;
+        for (const [a, b] of [['eName2', 'eName' + k], ['eHp2', 'eHp' + k], ['eBar2', 'eBar' + k]]) { const el = c.querySelector('#' + a); if (el) el.id = b; }
+        col.appendChild(c); ids.push(['eBox' + k, 'eBar' + k, 'eName' + k, 'eHp' + k]); }
+      this.eRows = ids.map(([b, r, n, h]) => ({ box: $(b), bar: $(r), name: $(n), hp: $(h) })).filter(r => r.bar); }
     if (!this.barEl) return;
     this.op += ((show ? 1 : 0) - this.op) * Math.min(1, dt * 4);
     this.barEl.style.opacity = this.op.toFixed(3); this.barEl.style.display = this.op < 0.01 ? 'none' : 'flex';
@@ -18,7 +24,7 @@ export class HUD {
     if (this.pHp) this.pHp.textContent = `${Math.max(0, Math.ceil(player.hp))} / ${player.maxHp}`;
     this.eRows.forEach((r, i) => {
       const e = enemies[i]; if (r.box) r.box.style.display = e ? '' : 'none'; if (!e) return;
-      r.bar.style.width = Math.max(0, 100 * e.hp / e.maxHp) + '%'; r.bar.style.background = col(e); r.name.textContent = e.def.name;
+      r.bar.style.width = Math.max(0, 100 * e.hp / e.maxHp) + '%'; r.bar.style.background = col(e); r.name.textContent = e.label || e.def.name;
       if (r.hp) r.hp.textContent = `${Math.max(0, Math.ceil(e.hp))} / ${e.maxHp}`;
       if (r.box) { r.box.classList.toggle('lk', e === lock); r.box.classList.toggle('ko', !!e.ko); }
     });
@@ -86,6 +92,7 @@ export class HUD {
       + `#pauseMenu .row{display:flex;justify-content:space-between;align-items:center;gap:24px;padding:12px 16px;margin:6px 0;border-radius:8px;font-size:clamp(18px,1.8vw,28px);letter-spacing:.08em}`
       + `#pauseMenu .row.sel{background:#ffd40022;border:2px solid #ffd400;box-shadow:0 0 16px #ffbf0044}`
       + `#pauseMenu .row .val{color:#ffe08a;font-weight:700}`
+      + `#pauseMenu .row.dis{opacity:.38}#pauseMenu .row.dis .val{color:#aab}`
       + `#pauseMenu .hint{margin-top:16px;text-align:center;opacity:.8;font-size:clamp(13px,1.2vw,18px);letter-spacing:.04em;line-height:1.45}`
       + `#pauseMenu .note{margin-top:8px;text-align:center;opacity:.65;font-size:clamp(12px,1.1vw,16px)}`;
     document.head.appendChild(css);
@@ -99,7 +106,7 @@ export class HUD {
   renderPause(st) {
     if (!this.pmRows) return;
     this.pmRows.innerHTML = (st.rows || []).map((r, i) =>
-      `<div class="row${i === st.cursor ? ' sel' : ''}"><span>${r.label}</span><span class="val">${r.value || ''}</span></div>`
+      `<div class="row${i === st.cursor ? ' sel' : ''}${r.disabled ? ' dis' : ''}"><span>${r.label}</span><span class="val">${r.value || ''}</span></div>`
     ).join('');
     if (this.pmNote) this.pmNote.textContent = st.note || '';
   }

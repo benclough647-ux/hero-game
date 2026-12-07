@@ -139,7 +139,7 @@ const MOVES = {
 };
 
 class AIBrain {
-  constructor(i = 0) { this.i = i; this.t = 0; this.strafe = i ? -1 : 1; this.strafeT = 0; this.think = 0.2 * i; this.mode = 'approach'; this.wantFly = false; this.flyHold = 0; this.legCd = 4 + 3 * i; this.dodgeT = -9; }
+  constructor(i = 0) { this.i = i; this.t = 0; this.strafe = i % 2 ? -1 : 1; this.strafeT = 0; this.think = 0.2 * Math.min(i, 4); this.mode = 'approach'; this.wantFly = false; this.flyHold = 0; this.legCd = 4 + 3 * Math.min(i, 2); this.dodgeT = -9; } // (i = enemy slot: odd slots circle the other way)
 }
 
 // soft yellow sprite used as a faint glow on a telegraphing villain (MeshBasic / additive: works with post-processing off)
@@ -229,7 +229,7 @@ export class Combat {
 
   // ---------- AI brains (one per villain) ----------
   brainOf(v) {
-    if (!v.brain) { const i = Math.max(0, this.enemies.indexOf(v)); v.brain = new AIBrain(i); v.aiCam = { forward: V(0, 0, 1), flatForward: V(0, 0, 1), right: V(-1, 0, 0), yawFacing: 0 }; }
+    if (!v.brain) { const i = v._slot ?? Math.max(0, this.enemies.indexOf(v)); v.brain = new AIBrain(i); v.aiCam = { forward: V(0, 0, 1), flatForward: V(0, 0, 1), right: V(-1, 0, 0), yawFacing: 0 }; }
     return v.brain;
   }
   get ai() { return this.enemies[0] ? this.brainOf(this.enemies[0]) : (this._ai || (this._ai = new AIBrain())); } // (tests / first villain)
@@ -1837,7 +1837,7 @@ export class Combat {
     if (B.flyHold > 0 && ai.state === 'ground' && !ai.action) ai.forceFly();
     if (B.flyHold <= 0 && ai.state === 'fly') { inp.descend = 1; }
     // keep fighting distance: the lead approaches / rushes, the support circles wider on its own side
-    B.strafeT -= dt; if (B.strafeT < 0) { B.strafe = (Math.random() < 0.7 ? 1 : -1) * (B.i ? -1 : 1); B.strafeT = 1.5 + Math.random() * 2; }
+    B.strafeT -= dt; if (B.strafeT < 0) { B.strafe = (Math.random() < 0.7 ? 1 : -1) * (B.i % 2 ? -1 : 1); B.strafeT = 1.5 + Math.random() * 2; }
     B.think -= dt;
     const busy = this.grabBusy(ai);
     const ideal = !lead || busy ? VILLAIN_AI.supportDist : B.mode === 'rush' || flee ? 2.2 : 16; // a fleeing player: the lead closes right in
@@ -1848,8 +1848,11 @@ export class Combat {
       if (sd < VILLAIN_AI.sep && sd > 1e-3) side += clamp(sep.dot(c.right) / sd, -1, 1) * (1 - sd / VILLAIN_AI.sep) * 1.5; }
     side = clamp(side, -1, 1);
     if (ai.state === 'fly') { // 3D steering toward an offset point near the player
-      const off = t2.copy(c.right).multiplyScalar(lead ? 0 : (B.i ? -1 : 1) * ideal * 0.6);
+      const off = t2.copy(c.right).multiplyScalar(lead ? 0 : (B.i % 2 ? -1 : 1) * ideal * 0.6 * (1 + 0.5 * Math.floor(B.i / 2))); // (3+ enemies: further slots take wider rings)
       const goal = chase.clone().addScaledVector(dir, -ideal).add(off); goal.y = Math.max(goal.y, playerAir ? tgt.y : 1.5);
+      // 3D separation: flying enemies close together (within ~1.6x the ground spacing) push apart so five don't stack on one point
+      for (const o of this.enemies) { if (o === ai || o.ko || o.disposed) continue; const sv = t3.copy(me).sub(this.chest(o, t4)), sl = sv.length(), R = VILLAIN_AI.sep * 1.6;
+        if (sl < R) { if (sl > 1e-3) sv.divideScalar(sl); else sv.set(c.right.x, 0.2, c.right.z); goal.addScaledVector(sv, (1 - sl / R) * R * 1.4); } }
       const g = goal.sub(me); const gl = g.length(); c.forward.copy(gl > 1e-3 ? g.divideScalar(gl) : dir);
       fwd = clamp(gl / 6, 0, 1); inp.boost = (flee ? d : gl) > 90 ? 1 : 0; // (the intercept point runs far ahead: boost on the real gap)
       if (B.flyHold <= 0) { inp.descend = 1; fwd *= 0.5; }
@@ -1876,7 +1879,7 @@ export class Combat {
     }
     if (B.think <= 0 && this.canAct(ai) && !player.ragdoll && !(busy && !lead)) {
       B.think = 0.28 + Math.random() * 0.4;
-      if (ai.def.tornado && !ai.playable && (ai.cd.tornado || 0) <= 0 && d <= TORNADO.galeR + 10 && (this.forceTornado || Math.random() < TORNADO.chance)) {
+      if (ai.def.tornado && !ai.playable && (ai.cd.tornado || 0) <= 0 && d <= TORNADO.galeR + 10 && (this.forceTornado || Math.random() < TORNADO.chance) && (this.enemies.length < 2 || (this.canStartAttack(ai) && !busy && !this.enemies.some(e => e !== ai && !e.ko && e.action?.type === 'tornado')))) { // (several Thrugs: one telegraph / one hold on the player at a time)
         if (this.startTornado(ai, player)) { C.lastAtk = this.wt; return inp; }
       }
       const beamAlly = this.isBeamAlly(ai);
@@ -2029,8 +2032,8 @@ export class Combat {
   }
 
   // respawn helpers
-  respawnNear(h, other) {
-    const a = Math.random() * Math.PI * 2; const p = other.pos.clone().add(V(Math.cos(a) * 45, 0, Math.sin(a) * 45));
+  respawnNear(h, other, ang, dist = 45) { // ang / dist: optional spread so several enemies don't come back on the same spot
+    const a = ang ?? Math.random() * Math.PI * 2; const p = other.pos.clone().add(V(Math.cos(a) * dist, 0, Math.sin(a) * dist));
     p.y = Math.max(other.pos.y, this.city.heightAt(p.x, p.z, 2)) + 12;
     this.reset(h, p); h.state = 'fly'; h.vel.set(0, 0, 0);
   }

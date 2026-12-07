@@ -1176,7 +1176,7 @@ export class Hero {
   }
   // Remove this instance from the scene and dispose unique materials / textures / effects.
   // Shared geometry and textures (the Villain A source C still uses) must be listed in keepGeometry / keepTextures.
-  disposeInstance({ keepGeometry = new Set(), keepTextures = new Set() } = {}) {
+  disposeInstance({ keepGeometry = new Set(), keepTextures = new Set(), keepMaterials = new Set() } = {}) {
     this.silence?.(); this.setVisible(false); this.parked = true; this.disposed = true;
     this.action = null; this.anim?.mixer?.stopAllAction?.();
     const root = this.rig?.root;
@@ -1184,6 +1184,7 @@ export class Hero {
     const seenT = new Set(), seenG = new Set(), seenM = new Set();
     const TEX = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap', 'lightMap'];
     root?.traverse(o => {
+      if (o.isSkinnedMesh && o.skeleton) o.skeleton.dispose(); // per-instance bone texture (the only GPU data a clone owns)
       const mats = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [];
       for (const m of mats) {
         if (!m || seenM.has(m)) continue; seenM.add(m);
@@ -1191,7 +1192,7 @@ export class Hero {
           const t = m[k]; if (!t || seenT.has(t)) continue; seenT.add(t);
           if (!keepTextures.has(t)) t.dispose();
         }
-        m.dispose?.();
+        if (!keepMaterials.has(m)) m.dispose?.(); // shared materials stay alive (and keep their compiled program) for the other instances
       }
       if (o.geometry && !seenG.has(o.geometry)) {
         seenG.add(o.geometry);

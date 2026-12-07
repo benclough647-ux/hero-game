@@ -54,7 +54,7 @@ function cloneMaterials(scene) {
     });
     o.material = many ? out : out[0];
   });
-  return [...seen.values()];
+  return { list: [...seen.values()], map: seen };
 }
 
 function paintHead(tex) {
@@ -402,29 +402,63 @@ function attachToBone(skinned, boneName, object, modelPos) {
   return true;
 }
 
-function attachThrugDecals(scene, unique) {
+// The emblem's texture, material and geometry live in the shared Thrug kit; each Thrug only gets its own Mesh node.
+function attachThrugDecals(scene, kit) {
   let skinned = null;
   scene.traverse(o => { if (!skinned && o.isSkinnedMesh && o.skeleton) skinned = o; });
   if (!skinned) return;
-
-  const emblemMap = guarded(makeEmblemTexture);
-  unique.push(emblemMap);
-  const emblemMat = new THREE.MeshStandardMaterial({
-    map: emblemMap, roughness: 0.38, metalness: 0.28, emissive: 0x222226, emissiveIntensity: 0.25,
-    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
-  });
-  const emblem = new THREE.Mesh(new THREE.CircleGeometry(0.070, 48), emblemMat);
+  if (!kit.emblemMat) {
+    const emblemMap = guarded(makeEmblemTexture);
+    kit.unique.push(emblemMap);
+    kit.emblemMat = new THREE.MeshStandardMaterial({
+      map: emblemMap, roughness: 0.38, metalness: 0.28, emissive: 0x222226, emissiveIntensity: 0.25,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+    });
+    kit.emblemGeo = new THREE.CircleGeometry(0.070, 48);
+  }
+  const emblem = new THREE.Mesh(kit.emblemGeo, kit.emblemMat);
   emblem.name = 'thrug_emblem';
   emblem.userData.keepVisible = true;
   emblem.renderOrder = 1;
   // High on the chest front, just under the yoke, in bind-pose model space.
   attachToBone(skinned, 'chest', emblem, new THREE.Vector3(0, 0.548, 0.32));
-
 }
 
+// Shared Thrug look (built by the first applyVillainCLook call, reused by every later Thrug): suit / head / eye materials,
+// the painted head canvas, the bone-part data texture and the emblem are created ONCE. Further Thrugs (wave clones, extra
+// enemies) are plain SkeletonUtils clones whose meshes just point at these same materials; only the skeleton, morph
+// influences and the emblem Mesh node are per instance.
+let thrugKit = null;
+export function thrugSharedAssets() {
+  const geos = new Set(), texs = new Set(), mats = new Set();
+  if (!thrugKit) return { geos, texs, mats };
+  for (const m of thrugKit.matMap.values()) { mats.add(m); for (const k of TEX_KEYS) if (m[k]?.isTexture) texs.add(m[k]); }
+  for (const t of thrugKit.unique) texs.add(t);
+  if (thrugKit.emblemMat) { mats.add(thrugKit.emblemMat); geos.add(thrugKit.emblemGeo); }
+  return { geos, texs, mats };
+}
+export function thrugKitStats() { return thrugKit ? { materials: thrugKit.matMap.size, uniqueTextures: thrugKit.unique.length } : null; }
+
+function applyThrugKit(scene) {
+  const kit = thrugKit;
+  let bodySkinned = null;
+  scene.traverse(o => {
+    if (o.isSkinnedMesh && /cent_body/i.test(o.name || '')) bodySkinned = bodySkinned || o;
+    if (/cape/i.test(o.name || '')) { o.visible = false; o.userData.forceHidden = true; }
+    if (o.isMesh && o.material) {
+      const swap = m => (m && kit.matMap.get(m)) || m;
+      o.material = Array.isArray(o.material) ? o.material.map(swap) : swap(o.material);
+    }
+  });
+  attachThrugDecals(scene, kit);
+  scene.userData.thrugPaint = { mode: 'shader', shared: true, meshes: bodySkinned ? [bodySkinned.name] : [] };
+  scene.userData.uniqueTextures = kit.unique;
+  return scene;
+}
 
 export function applyVillainCLook(scene) {
-  const mats = cloneMaterials(scene);
+  if (thrugKit) return applyThrugKit(scene);
+  const cm = cloneMaterials(scene), mats = cm.list;
   let bodySkinned = null;
   scene.traverse(o => {
     if (o.isSkinnedMesh && /cent_body/i.test(o.name || '')) bodySkinned = bodySkinned || o;
@@ -471,7 +505,9 @@ export function applyVillainCLook(scene) {
       }
     });
   }
-  attachThrugDecals(scene, unique);
+  const kit = { matMap: cm.map, unique, emblemMat: null, emblemGeo: null };
+  attachThrugDecals(scene, kit);
+  thrugKit = kit;
   scene.userData.thrugPaint = { mode: 'shader', meshes: bodySkinned ? [bodySkinned.name] : [] };
   scene.userData.uniqueTextures = unique;
   return scene;

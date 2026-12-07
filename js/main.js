@@ -8,7 +8,7 @@ import { City, BLOCK, HALF } from './city.js';
 import { World } from './world.js';
 import { Traffic } from './traffic.js';
 import { Hero, preloadHeroModels } from './heroes.js';
-import { cloneSkinnedGltf, applyVillainCLook, collectAssets } from './villainc.js';
+import { cloneSkinnedGltf, applyVillainCLook, collectAssets, thrugSharedAssets, thrugKitStats } from './villainc.js';
 import { unlockAudio, setWorldRate, setWorldSfx, slowmoSound } from './audio.js';
 for (const ev of ['pointerdown', 'keydown', 'touchstart']) addEventListener(ev, unlockAudio, { passive: true });
 import { Effects } from './effects.js';
@@ -93,13 +93,15 @@ Hero.onBoom = (p, pushR, src, scale) => { // playable C: a larger flight-wake pu
 combat.enemies = villains; combat.player = heroes[idx]; for (const v of villains) combat.brainOf(v); // one AI brain each (A leads first)
 const NOINP = { moveX: 0, moveY: 0, lookX: 0, lookY: 0, boost: 0, descend: 0 };
 let modelCache = null, villainC = null, cSpawned = false, cUnlocked = false, ally = null, wave = 'ab'; // 'ab' | 'thrug' — alternating cycle
-let enemySelect = 'cycle'; // 'cycle' | 'villainA' | 'villainB' | 'villainC' — pause-menu Select Enemy (cycle is the default A+B then Thrug)
+let enemySelect = 'cycle'; // 'cycle' | 'vertrumites' | 'villainC' — pause-menu Select Enemy (cycle is the default A+B then Thrug)
+let enemyCount = 1; // pause-menu Enemy Number (1..MAX_ENEMIES): how many of Vertrumites / Thrug are in the fight at once
+const MAX_ENEMIES = 5;
 const ENEMY_OPTIONS = [
   { key: 'cycle', label: 'Normal cycle' },
-  { key: 'villainA', label: 'Villain A' },
-  { key: 'villainB', label: 'Villain B' },
+  { key: 'vertrumites', label: 'Vertrumites' }, // Villain A and Villain B models, alternating A, B, A, B, A
   { key: 'villainC', label: 'Thrug' },
 ];
+const extraVerts = []; // Vertrumites beyond the canonical A (slot 0) and B (slot 1): SkeletonUtils clones in slot order (2, 3, 4)
 let menuOpen = false, pausedByMenu = false, menuCursor = 0, menuRepeat = 0, menuStick = 0;
 
 // post-processing: HDR render -> subtle bloom -> ACES tone map + sRGB
@@ -286,7 +288,7 @@ preloadHeroModels((p, url) => {
   for (const h of everyone) {
     let levels = models?.[h.key];
     // Villain A adopts a skeleton clone so the loaded source stays intact for Villain C (shared geometry, no second download).
-    if (h.key === 'villainA' && levels?.skinned) levels = { skinned: cloneSkinnedGltf(levels.skinned) };
+    if ((h.key === 'villainA' || h.key === 'villainB') && levels?.skinned) levels = { skinned: cloneSkinnedGltf(levels.skinned) };
     if (levels && h.adoptModels(levels)) h.setQuality(quality.preset);
     else { fallback = true; console.warn('Using primitive fallback for', h.key); }
   }
@@ -342,11 +344,38 @@ function setAlly(key) {
   hud.say(`Ally: ${h.def.name}`);
 }
 function sourceAssets() { return collectAssets(modelCache?.villainA?.skinned?.scene); }
+// Everything that is shared between instances (the A / B sources, the canonical heroes, the Thrug kit): never disposed with one clone.
+function keepAssets() {
+  const k = { geos: new Set(), texs: new Set(), mats: new Set() };
+  const addRoot = r => { if (!r) return; collectAssets(r, k.geos, k.texs); r.traverse(o => { for (const m of (o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : [])) if (m) k.mats.add(m); }); };
+  addRoot(modelCache?.villainA?.skinned?.scene); addRoot(modelCache?.villainB?.skinned?.scene);
+  for (const v of villains) if (!v.disposed && !v._waveClone && !v._extra) addRoot(v.rig?.root);
+  if (villainC?.rig?.root) addRoot(villainC.rig.root);
+  const t = thrugSharedAssets(); for (const g of t.geos) k.geos.add(g); for (const x of t.texs) k.texs.add(x); for (const m of t.mats) k.mats.add(m);
+  return k;
+}
+// Remove a clone (wave Thrug / extra enemy) for good: let go of anything it holds, dispose only what is unique to it, drop it from the lists.
+function retire(v) {
+  if (!v || v.disposed) return;
+  for (const h of [heroes[idx], ally, ...villains]) {
+    if (!h || h === v) continue;
+    if (h.grabbing === v) combat.releaseGrab(h);
+    if (h.legGrabbing === v) combat.releaseLeg(h);
+  }
+  if (v.grabbing) combat.releaseGrab(v);
+  if (v.legGrabbing) combat.releaseLeg(v);
+  if (v.legGrabbedBy) combat.releaseLeg(v.legGrabbedBy);
+  combat.clearWarn(v);
+  if (combat.lockTgt === v) combat.setLock(false);
+  v.action = null; v.ragdoll = null;
+  const keep = keepAssets();
+  v.disposeInstance({ keepGeometry: keep.geos, keepTextures: keep.texs, keepMaterials: keep.mats });
+  for (const arr of [villains, everyone, extraVerts]) { const i = arr.indexOf(v); if (i >= 0) arr.splice(i, 1); }
+}
 function disposeStarter(v) {
   if (!v || v.disposed) return;
-  const keep = v.key === 'villainA' ? sourceAssets() : { geos: new Set(), texs: new Set() };
-  if (villainC?.rig?.root) collectAssets(villainC.rig.root, keep.geos, keep.texs);
-  v.disposeInstance({ keepGeometry: keep.geos, keepTextures: keep.texs });
+  const keep = keepAssets();
+  v.disposeInstance({ keepGeometry: keep.geos, keepTextures: keep.texs, keepMaterials: keep.mats });
 }
 function parkOut(v) {
   if (!v || v.disposed) return;
@@ -357,9 +386,9 @@ function parkOut(v) {
   combat.reset(v, v.pos);
   v.parked = true; v.ko = false; v.setVisible(false);
 }
-function entranceFor(C, P) {
-  const a = P.yaw + Math.PI + (Math.random() - 0.5) * 0.6;
-  const dist = 38, lx = P.pos.x + Math.sin(a) * dist, lz = P.pos.z + Math.cos(a) * dist;
+function entranceFor(C, P, slot = 0, n = 1) {
+  const a = P.yaw + Math.PI + (Math.random() - 0.5) * 0.6 + (slot - (n - 1) / 2) * 0.62; // several enemies: fan out behind you
+  const dist = 38 + 7 * (slot % 2), lx = P.pos.x + Math.sin(a) * dist, lz = P.pos.z + Math.cos(a) * dist;
   const landY = Math.max(P.pos.y, city.heightAt(lx, lz, 2)) + 10;
   C.pos.set(lx, landY + 72, lz); C.yaw = Math.atan2(P.pos.x - lx, P.pos.z - lz);
   C.state = 'fly'; C.vel.set(0, -48, 0); C.entranceT = 1.7; C.entranceLand = landY;
@@ -416,16 +445,30 @@ function spawnVillainC(P) {
   hud.say('Thrug arrives!');
   return C;
 }
-function spawnEnemyThrugClone(P) {
+function spawnEnemyThrugClone(P, slot = 0, n = 1) {
   if (!modelCache?.villainA?.skinned) return null;
   const C = new Hero('villainC', scene, fx);
   adoptThrugModel(C);
-  entranceFor(C, P); C.isPlayer = false; C.playable = false; C._waveClone = true; C.setVisible(true);
+  C._slot = slot;
+  entranceFor(C, P, slot, n); C.isPlayer = false; C.playable = false; C._waveClone = true; C.setVisible(true);
   villains.push(C); everyone.push(C); combat.brainOf(C);
   cSpawned = true; wave = 'thrug';
-  hud.say('Thrug arrives!');
+  if (slot === 0) hud.say('Thrug arrives!');
   return C;
 }
+// An extra Vertrumite (Villain A or B model): a SkeletonUtils clone of the loaded source, sharing its geometry, textures and materials.
+function spawnExtraVertrumite(kind, P, slot, n) {
+  const src = modelCache?.[kind]?.skinned; if (!src) return null;
+  const e = new Hero(kind, scene, fx);
+  e.adoptModels({ skinned: cloneSkinnedGltf(src) });
+  e.setQuality?.(quality.preset); noShadows(e.rig.root);
+  e._extra = true; e._slot = slot;
+  e.isPlayer = false; e.playable = false; e.parked = false; e.setVisible(true);
+  combat.reset(e, P.pos); combat.respawnNear(e, P, enemyAngle(P, slot, n), 45 + 8 * (slot % 2));
+  villains.push(e); everyone.push(e); combat.brainOf(e);
+  return e;
+}
+function enemyAngle(P, slot, n) { return P.yaw + Math.PI / 2 + (slot - (n - 1) / 2) * (Math.PI * 2 / Math.max(3, n + 1)) + (Math.random() - 0.5) * 0.3; }
 function beginThrugWave(P) {
   const A = villains.find(v => v.key === 'villainA');
   const B = villains.find(v => v.key === 'villainB');
@@ -436,9 +479,7 @@ function beginThrugWave(P) {
 }
 function finishThrugWave(C, P) {
   if (C?._waveClone) {
-    const keep = sourceAssets();
-    if (villainC?.rig?.root) collectAssets(villainC.rig.root, keep.geos, keep.texs);
-    C.disposeInstance({ keepGeometry: keep.geos, keepTextures: keep.texs });
+    retire(C);
   } else if (C) {
     if (!cUnlocked) unlockVillainC(C);
     else { C.playable = true; parkOut(C); }
@@ -465,56 +506,86 @@ function activeEnemies() { return villains.filter(v => !v.disposed && !v.parked 
 function enemyOptionLabel(key = enemySelect) {
   return ENEMY_OPTIONS.find(o => o.key === key)?.label || 'Normal cycle';
 }
-function starterOf(key) { return villains.find(v => v.key === key && !v._waveClone && !v.disposed); }
+function starterOf(key) { return villains.find(v => v.key === key && !v._waveClone && !v._extra && !v.disposed); }
 function liveEnemyThrug() { return villains.find(v => v.key === 'villainC' && !v.disposed && !v.parked && !v.playable); }
+function thrugClones() { return villains.filter(v => v.key === 'villainC' && v._waveClone && !v.disposed); }
 // Park or dispose every enemy Thrug (wave clones are disposed; the canonical body is made playable and parked).
 function parkEnemyThrug() {
-  for (const v of villains) {
+  for (const v of [...villains]) {
     if (!v || v.disposed || v.key !== 'villainC' || v.playable || v === heroes[idx] || v === ally) continue;
-    if (v._waveClone) {
-      const keep = sourceAssets();
-      if (villainC?.rig?.root) collectAssets(villainC.rig.root, keep.geos, keep.texs);
-      v.disposeInstance({ keepGeometry: keep.geos, keepTextures: keep.texs });
-    } else { v.playable = true; parkOut(v); }
+    if (v._waveClone) retire(v);
+    else { v.playable = true; parkOut(v); }
   }
   cSpawned = false;
 }
-function bringStarter(v, P) {
+// Put a canonical Villain A / B in (spread around you) or take them out of the fight.
+function useStarter(v, on, P, slot, n) {
   if (!v || v.disposed) return;
-  v.playable = false;
+  if (!on) { parkOut(v); return; }
+  v.playable = false; v._slot = slot;
+  if (v.brain) v.brain = null; // re-seat the AI brain on its slot (strafe side / timers)
+  combat.brainOf(v);
   if (v.parked || v.visibleFlag === false) {
     v.parked = false; v.setVisible(true);
-    combat.respawnNear(v, P);
+    combat.respawnNear(v, P, enemyAngle(P, slot, n), 45 + 8 * (slot % 2));
   } else v.parked = false;
 }
-// Single-enemy mode always uses a wave clone for Thrug so the canonical body stays selectable as character / ally.
-function ensureSelectedEnemy(P) {
-  if (enemySelect === 'cycle') return;
+function labelEnemies() { // "THRUG 2" ... only when there is more than one of a kind
+  const n = enemySelect === 'cycle' ? 0 : enemyCount;
+  const byKey = {};
+  for (const v of villains) { if (v.disposed || v.parked || v.playable) { v.label = null; continue; }
+    const k = v.key; byKey[k] = (byKey[k] || 0) + 1; v.label = n > 1 && enemySelect === 'villainC' ? `${v.def.name} ${byKey[k]}` : null; }
+}
+// Make the fight match the pause-menu choice (Select Enemy + Enemy Number). Idempotent: call it again after any change.
+function reconcileEnemies(P) {
+  const n = Math.max(1, Math.min(MAX_ENEMIES, enemyCount | 0));
+  if (enemySelect === 'cycle') {
+    for (const e of [...extraVerts]) retire(e);
+    restoreNormalCycle(P); return;
+  }
   const A = starterOf('villainA'), B = starterOf('villainB');
-  if (enemySelect === 'villainA') { parkEnemyThrug(); parkOut(B); bringStarter(A, P); wave = 'ab'; }
-  else if (enemySelect === 'villainB') { parkEnemyThrug(); parkOut(A); bringStarter(B, P); wave = 'ab'; }
-  else if (enemySelect === 'villainC') {
-    parkOut(A); parkOut(B);
-    let live = liveEnemyThrug();
-    if (live && !live._waveClone) { live.playable = true; parkOut(live); live = null; }
-    if (!live) spawnEnemyThrugClone(P);
+  if (enemySelect === 'vertrumites') {
+    parkEnemyThrug();
+    useStarter(A, n > 0, P, 0, n); useStarter(B, n > 1, P, 1, n);
+    const need = Math.max(0, n - 2);
+    while (extraVerts.length > need) retire(extraVerts[extraVerts.length - 1]);
+    while (extraVerts.length < need) {
+      const slot = extraVerts.length + 2, e = spawnExtraVertrumite(slot % 2 === 0 ? 'villainA' : 'villainB', P, slot, n);
+      if (!e) break; extraVerts.push(e);
+    }
+    wave = 'ab'; cSpawned = false;
+  } else if (enemySelect === 'villainC') {
+    for (const e of [...extraVerts]) retire(e);
+    useStarter(A, false, P); useStarter(B, false, P);
+    const canon = liveEnemyThrug();
+    if (canon && !canon._waveClone) { canon.playable = true; parkOut(canon); }
+    let live = thrugClones();
+    while (live.length > n) { retire(live[live.length - 1]); live = thrugClones(); }
+    while (live.length < n) { const c = spawnEnemyThrugClone(P, live.length, n); if (!c) break; live = thrugClones(); }
     wave = 'thrug'; cSpawned = true;
   }
+  labelEnemies();
 }
 function restoreNormalCycle(P) {
   parkEnemyThrug();
   const A = starterOf('villainA'), B = starterOf('villainB');
   wave = 'ab'; cSpawned = false;
-  for (const v of [A, B]) bringStarter(v, P);
+  for (const [i, v] of [A, B].entries()) useStarter(v, true, P, i, 2);
+  labelEnemies();
   hud.say('Normal cycle');
 }
 function setEnemySelect(key) {
   if (!key || !ENEMY_OPTIONS.some(o => o.key === key)) return;
   if (key === enemySelect) return;
   enemySelect = key;
-  const P = heroes[idx];
-  if (key === 'cycle') restoreNormalCycle(P);
-  else { ensureSelectedEnemy(P); hud.say('Enemy: ' + enemyOptionLabel(key)); }
+  reconcileEnemies(heroes[idx]);
+  if (key !== 'cycle') hud.say(`Enemy: ${enemyOptionLabel(key)} x${enemyCount}`);
+}
+function setEnemyCount(k) {
+  k = Math.max(1, Math.min(MAX_ENEMIES, Math.round(+k) || 1));
+  if (k === enemyCount) return;
+  enemyCount = k;
+  if (enemySelect !== 'cycle') { reconcileEnemies(heroes[idx]); hud.say(`Enemy Number: ${k}`); }
 }
 function pauseRows() {
   const P = heroes[idx];
@@ -522,6 +593,7 @@ function pauseRows() {
     { label: 'Character', value: P?.def?.name || '' },
     { label: 'Ally', value: ally && ally !== P ? ally.def.name : 'No ally' },
     { label: 'Select Enemy', value: enemyOptionLabel() },
+    { label: 'Enemy Number', value: String(enemyCount), disabled: enemySelect === 'cycle' }, // applies to Vertrumites / Thrug only
     { label: 'Resume', value: '' },
   ];
 }
@@ -555,6 +627,8 @@ function applyMenu(dir) { // dir -1 / +1 cycles the selected row; 0 confirms
     setAlly(next ? next.key : null);
   } else if (menuCursor === 2) {
     setEnemySelect(cycleArr(ENEMY_OPTIONS.map(o => o.key), enemySelect, dir || 1));
+  } else if (menuCursor === 3) {
+    if (enemySelect !== 'cycle') setEnemyCount(((enemyCount - 1 + (dir || 1) + MAX_ENEMIES * 4) % MAX_ENEMIES) + 1);
   } else if (dir === 0) closeMenu();
   hud.renderPause(menuState());
 }
@@ -568,9 +642,10 @@ function handleMenuNav(dt, inp) {
     else if (stickX > 0.6) { right = true; menuRepeat = 0.22; }
     else if (stickX < -0.6) { left = true; menuRepeat = 0.22; }
   }
-  const nRows = pauseRows().length;
-  if (up) { menuCursor = (menuCursor + nRows - 1) % nRows; hud.renderPause(menuState()); }
-  if (down) { menuCursor = (menuCursor + 1) % nRows; hud.renderPause(menuState()); }
+  const rows = pauseRows(), nRows = rows.length;
+  const step = d => { let c = menuCursor; for (let i = 0; i < nRows; i++) { c = (c + d + nRows) % nRows; if (!rows[c].disabled) break; } menuCursor = c; hud.renderPause(menuState()); }; // greyed rows are skipped
+  if (up) step(-1);
+  if (down) step(1);
   if (left) applyMenu(-1);
   if (right) applyMenu(1);
   if (inp.jumpPressed) applyMenu(0);
@@ -599,6 +674,21 @@ function stepSlowmo(dt) { // ease the world clock in log space so 1 -> 0.1 feels
   slow.rate = Math.exp(Math.log(slow.rate) + (Math.log(target) - Math.log(slow.rate)) * k);
   if (Math.abs(slow.rate - target) < 0.002) slow.rate = target;
   setWorldRate(slow.rate); hud.slowmo((1 - slow.rate) / (1 - SLOWMO.rate));
+}
+// Hard floor under the AI's soft spacing: free enemies (not mid-attack / grabbed / thrown) that end up inside each other are eased apart.
+const sepTmp = new THREE.Vector3();
+function separateEnemies(wdt) {
+  const L = activeEnemies().filter(v => !v.ko && !v.entranceT && free(v) && !v.grabbing && !v.legGrabbing && !v.action);
+  if (L.length < 2) return;
+  const maxStep = 14 * wdt;
+  for (let i = 0; i < L.length; i++) for (let j = i + 1; j < L.length; j++) {
+    const a = L[i], b = L[j], R = 2.6 * Math.max(a.def.height, b.def.height) / 1.83;
+    sepTmp.copy(a.pos).sub(b.pos); const d = sepTmp.length();
+    if (d >= R) continue;
+    if (d < 1e-3) sepTmp.set(Math.cos(i * 2.4), 0, Math.sin(i * 2.4)); else sepTmp.divideScalar(d);
+    const push = Math.min(maxStep, (R - d) * 0.5);
+    a.pos.addScaledVector(sepTmp, push); b.pos.addScaledVector(sepTmp, -push);
+  }
 }
 function combatFrame(dt, inp) {
   combat.prepareInput(dt, inp); // bumper tap vs hold
@@ -651,14 +741,12 @@ function combatFrame(dt, inp) {
   const A = starterOf('villainA'), B = starterOf('villainB');
   const liveC = liveEnemyThrug();
   if (enemySelect !== 'cycle') {
-    // Locked to one enemy: after the usual 4s they come back alone, at full HP. Never advance the wave.
-    if (enemySelect === 'villainC') {
-      if (liveC && liveC.ko && liveC.koT > 4) combat.respawnNear(liveC, P);
-      else if (!liveC) spawnEnemyThrugClone(P);
-    } else {
-      const v = enemySelect === 'villainA' ? A : B;
-      if (v && !v.parked && !v.playable && !v.disposed && v.ko && v.koT > 4) combat.respawnNear(v, P);
+    // Locked to Vertrumites / Thrug: every enemy comes back on its own ~4s after its own KO, at full HP. The wave never advances.
+    for (const v of villains) {
+      if (v.disposed || v.parked || v.playable || !v.ko || v.koT <= 4) continue;
+      combat.respawnNear(v, P, enemyAngle(P, v._slot || 0, enemyCount), 45 + 8 * ((v._slot || 0) % 2));
     }
+    separateEnemies(wdt);
   } else {
     // A starter is "in the fight" only if they're not parked / disposed / playable (solo tests park B).
     const starterIn = v => !!(v && !v.disposed && !v.parked && !v.playable);
@@ -746,7 +834,7 @@ window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, ge
   get other() { return heroes[idx === 0 || idx === 1 ? idx ^ 1 : 0]; }, hud, compass, camera, get active() { return heroes[idx]; }, switchHero, setCharacter, setAlly,
   input, get renderer() { return renderer; }, get composer() { return composer; }, quality, begin, step, render, diag, gfx, hardRebuild, rebuildGpuResources, probeFrame,
   setPaused(v) { paused = v; }, get paused() { return paused; }, get menuOpen() { return menuOpen; },
-  openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect,
+  openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect, get enemyCount() { return enemyCount; }, setEnemyCount, MAX_ENEMIES, thrugKitStats, keepAssets,
   gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; },
   spawnTestEnemy() {
     if (!modelCache?.villainA?.skinned) return null;

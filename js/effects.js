@@ -178,7 +178,7 @@ export class Effects {
 
   // building hit: crack decal on the wall face, chunks of concrete, dust and sparks
   impact(p, normal, power = 1, scorch = false) {
-    const m = this.decals[this.decalI]; this.decalI = (this.decalI + 1) % this.decals.length;
+    const m = this.decals[this.decalI % this.decals.length]; this.decalI = (this.decalI + 1) % this.decals.length;
     m.visible = true; m.position.copy(p).addScaledVector(normal, 0.06); m.lookAt(P.copy(m.position).add(normal));
     m.rotateZ(Math.random() * 6.28); const sc = (scorch ? 3 : 4) + 6 * Math.min(1, power); m.scale.set(sc, sc, 1);
     m.material.color.setHex(scorch ? 0x111111 : 0x2a2a2a);
@@ -211,7 +211,7 @@ export class Effects {
     }
     // postage-stamp decal on the nearest "ground" under the hit (reuses the crack decal pool if present)
     if (this.decals && this.decalI != null) {
-      const m = this.decals[this.decalI % this.decals.length]; this.decalI++;
+      const m = this.decals[this.decalI % this.decals.length]; this.decalI = (this.decalI + 1) % this.decals.length;
       m.position.set(p.x, Math.max(0.02, p.y - 1.2), p.z); m.rotation.x = -Math.PI / 2; m.scale.setScalar(0.7 + Math.random() * 0.5);
       if (m.material) { m.material.color.setHex(0x5a0000); m.material.opacity = 0.7; m.material.transparent = true; }
       m.visible = true;
