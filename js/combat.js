@@ -1849,6 +1849,7 @@ export class Combat {
     return this.enemies.some(e => e !== ai && (e.grabbing || e.legGrabbing || e.action?.type === 'tackle' || e.action?.type === 'leggrab'));
   }
   canStartAttack(ai) {
+    if (ai && ai === this.ally) return true; // the gap / no-overlap rules keep *enemy* telegraphs readable; they must not lock the ally out
     if (this.wt - this.coord.lastAtk < VILLAIN_AI.gap) return false;
     // don't overlap 1.2 s telegraphs / lunges (the indicator should be readable as one attack)
     for (const e of this.enemies) {
@@ -1863,8 +1864,10 @@ export class Combat {
   aiStart(ai, type, dir) {
     if (!this.canStartAttack(ai)) return false;
     if ((type === 'tackle' || type === 'grab') && this.grabBusy(ai)) return false;
-    const ok = this.start(ai, type, dir, this.prey(ai) || this.player);
-    if (ok) { this.coord.lastAtk = this.wt; this.coord.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ai.key, type }); if (this.coord.starts.length > 80) this.coord.starts.shift(); }
+    // the ally attacks its foe (set by allyInput); prey() is the villains' target picker and can return the ally itself
+    const tgt = ai === this.ally && this.allyFoe && !this.allyFoe.ko ? this.allyFoe : (this.prey(ai) || this.player);
+    const ok = this.start(ai, type, dir, tgt);
+    if (ok) { if (ai !== this.ally) this.coord.lastAtk = this.wt; this.coord.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ai.key, type }); if (this.coord.starts.length > 80) this.coord.starts.shift(); }
     return ok;
   }
   // the target is flying / running away from `a` (its velocity points away from a): used for the pursuit tweaks (PURSUIT)
@@ -2171,10 +2174,11 @@ export class Combat {
     }
     // run the villain AI against the chosen foe (no 1.2 s telegraph: ally.playable or !villain)
     const was = this.player;
-    // temporarily treat the foe as the "player" the thinker chases
+    // temporarily treat the foe as the "player" the thinker chases (allyFoe: aiStart aims the ally's attack at it)
     ally.climbOk = !!(ally.def.wallRun && foe.pos.y > ally.pos.y + 4 && foe.state !== 'fly'); // Black Feud ally: run up a building only when the foe is up there
+    this.allyFoe = foe;
     const inp = this.aiInput(dt, ally, foe);
-    this.player = was;
+    this.player = was; this.allyFoe = null;
     // spring back toward the player if we drifted too far
     const sep = ally.pos.distanceTo(player.pos);
     if (sep > 55) { inp.moveY = 1; inp.boost = 1; }
