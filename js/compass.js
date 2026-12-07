@@ -39,9 +39,9 @@ export class Compass {
     this.markers = new Map(); this._ids = new WeakMap(); this._seq = 0; this._last = []; this._sig = ''; this._visible = false;
     this._w = 0; this._h = 0;
     const css = document.createElement('style');
-    css.textContent = '#compass{position:fixed;left:50%;top:8px;transform:translateX(-50%);width:min(680px,62vw);height:52px;z-index:6;pointer-events:none;display:none}'
+    css.textContent = '#compass{position:fixed;left:50%;top:6px;transform:translateX(-50%);width:min(640px,58vw);height:32px;z-index:6;pointer-events:none;display:none}'
       + '#compass canvas{width:100%;height:100%;display:block}'
-      + '#bars{top:max(64px,calc(2vh + 48px))!important}';
+      + '#bars{top:max(40px,calc(2vh + 28px))!important}';
     document.head.appendChild(css);
     const el = document.createElement('div'); el.id = 'compass';
     const cv = document.createElement('canvas'); el.appendChild(cv);
@@ -146,7 +146,7 @@ export class Compass {
   }
 
   _draw(w, h, dpr, yaw, placed, nearId, nearDist) {
-    const ctx = this.ctx, barY = 2, barH = 36, r = 7;
+    const ctx = this.ctx, barY = 1, barH = 18, r = 5;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
     ctx.beginPath(); _rr(ctx, 0.5, barY, w - 1, barH, r);
     ctx.fillStyle = 'rgba(6,10,18,0.78)'; ctx.fill();
@@ -164,14 +164,14 @@ export class Compass {
       const cardinal = !(i % 6), major = !(i % 3);
       ctx.globalAlpha = a;
       ctx.fillStyle = cardinal ? '#ffe08a' : '#fff';
-      ctx.fillRect(x - 0.75, barY + 4, 1.5, cardinal ? 12 : major ? 8 : 5);
+      ctx.fillRect(x - 0.6, barY + 1.5, 1.2, cardinal ? 5 : major ? 4 : 2.5);
       if (cardinal) {
         const lab = CARDINALS.find(c => Math.abs(CompassMath.wrap(c[0] - head)) < 1e-6);
         if (lab) {
-          ctx.font = `700 ${lab[1] === 'N' ? 15 : 13}px Segoe UI,Arial,sans-serif`;
+          ctx.font = `700 ${lab[1] === 'N' ? 13 : 11}px Segoe UI,Arial,sans-serif`;
           ctx.fillStyle = lab[1] === 'N' ? '#ffe08a' : '#f4f7ff';
           ctx.shadowColor = '#000'; ctx.shadowBlur = 3;
-          ctx.fillText(lab[1], x, barY + 22);
+          ctx.fillText(lab[1], x, barY + 12);
           ctx.shadowBlur = 0;
         }
       }
@@ -182,25 +182,25 @@ export class Compass {
       const x = xOf(p.u), dScale = Math.max(0.55, Math.min(1.15, 1.12 - p.dist / 420));
       const alpha = Math.max(0.5, Math.min(1, 1.05 - p.dist / 650)) * (p.edge ? 0.95 : fade(p.u));
       ctx.globalAlpha = alpha;
-      const s = 7 * dScale * (p.lock ? 1.25 : 1);
-      if (p.edge) _chevron(ctx, x, barY + barH * 0.46, s + 2, p.edge, p.color);
-      else if (p.kind === 'group') _square(ctx, x, barY + barH * 0.46, s, p.color, p.lock);
-      else _diamond(ctx, x, barY + barH * 0.46, s, p.color, p.lock);
+      const s = 5 * dScale * (p.lock ? 1.2 : 1);
+      if (p.edge) _chevron(ctx, x, barY + barH * 0.5, s + 1.5, p.edge, p.color);
+      else if (p.kind === 'group') _square(ctx, x, barY + barH * 0.5, s, p.color, p.lock);
+      else _diamond(ctx, x, barY + barH * 0.5, s, p.color, p.lock);
     }
     ctx.globalAlpha = 1;
     ctx.restore();
 
     ctx.fillStyle = '#ffe08a';
     ctx.beginPath();
-    ctx.moveTo(w * 0.5, barY + barH - 1); ctx.lineTo(w * 0.5 - 6, barY + barH + 6); ctx.lineTo(w * 0.5 + 6, barY + barH + 6);
+    ctx.moveTo(w * 0.5, barY + barH - 1); ctx.lineTo(w * 0.5 - 4, barY + barH + 4); ctx.lineTo(w * 0.5 + 4, barY + barH + 4);
     ctx.closePath(); ctx.fill();
     ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 1; ctx.stroke();
 
     if (nearId && Number.isFinite(nearDist)) {
-      ctx.font = '700 12px Segoe UI,Arial,sans-serif';
+      ctx.font = '700 11px Segoe UI,Arial,sans-serif';
       ctx.fillStyle = 'rgba(255,210,160,0.95)'; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
       ctx.shadowColor = '#000'; ctx.shadowBlur = 3;
-      ctx.fillText(`${Math.round(nearDist)} m`, w * 0.5, barY + barH + 7);
+      ctx.fillText(`${Math.round(nearDist)} m`, w * 0.5, barY + barH + 4);
       ctx.shadowBlur = 0;
     }
   }
@@ -222,7 +222,7 @@ function _diamond(ctx, x, y, s, color, lock) {
   ctx.beginPath(); ctx.moveTo(x, y - s); ctx.lineTo(x + s * 0.75, y); ctx.lineTo(x, y + s); ctx.lineTo(x - s * 0.75, y); ctx.closePath();
   ctx.fillStyle = color; ctx.fill();
   ctx.strokeStyle = lock ? LOCK_RING : 'rgba(0,0,0,0.65)'; ctx.lineWidth = lock ? 2.2 : 1; ctx.stroke();
-  if (lock) { ctx.beginPath(); ctx.arc(x, y, s + 3.5, 0, Math.PI * 2); ctx.strokeStyle = LOCK_RING; ctx.lineWidth = 1.4; ctx.stroke(); }
+  if (lock) { ctx.beginPath(); ctx.arc(x, y, s + 2.4, 0, Math.PI * 2); ctx.strokeStyle = LOCK_RING; ctx.lineWidth = 1.2; ctx.stroke(); }
 }
 function _square(ctx, x, y, s, color, lock) {
   ctx.fillStyle = color; ctx.fillRect(x - s * 0.7, y - s * 0.7, s * 1.4, s * 1.4);
