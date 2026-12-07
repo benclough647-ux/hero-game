@@ -14,6 +14,7 @@ for (const ev of ['pointerdown', 'keydown', 'touchstart']) addEventListener(ev, 
 import { Effects } from './effects.js';
 import { ThirdPersonCamera } from './camera.js';
 import { HUD } from './hud.js';
+import { Compass } from './compass.js';
 import { QualityManager } from './quality.js';
 import { Combat, DODGE } from './combat.js';
 import { Diag, estimateTextureMemory } from './diag.js';
@@ -75,7 +76,7 @@ heroes[0].pos.set(-HALF + 20 * BLOCK + 9, 0, -HALF + 22 * BLOCK + 9); heroes[1].
 villains[0].pos.set(-HALF + 20 * BLOCK + 9 + 40, 0, -HALF + 22 * BLOCK + 9 - 8); villains[0].yaw = -Math.PI / 2;
 villains[1].pos.set(-HALF + 20 * BLOCK + 9 + 40, 0, -HALF + 22 * BLOCK + 9 + 8); villains[1].yaw = -Math.PI / 2;
 for (const v of villains) v.isPlayer = false;
-const input = new Input(renderer.domElement), cam = new ThirdPersonCamera(camera), hud = new HUD();
+const input = new Input(renderer.domElement), cam = new ThirdPersonCamera(camera), hud = new HUD(), compass = new Compass();
 const combat = new Combat(scene, fx, city, cam, hud);
 Hero.onCrash = (p, a) => combat.shakeNear(p, a);
 Hero.onBoom = (p, pushR, src, scale) => { // playable C: a larger flight-wake push; others use the default 22 m radius
@@ -532,11 +533,13 @@ function openMenu() {
   menuOpen = true; pausedByMenu = !paused; paused = true;
   document.exitPointerLock?.();
   hud.openPause(menuState());
+  compass.setVisible(false);
 }
 function closeMenu() {
   menuOpen = false; hud.closePause();
   if (pausedByMenu) paused = false;
   pausedByMenu = false;
+  if (started) compass.setVisible(true);
 }
 function cycleArr(arr, cur, dir) {
   const i = Math.max(0, arr.findIndex(x => x === cur));
@@ -726,13 +729,21 @@ function step(dt, raw, noRender) {
   city.update(camera.position, view);
   const msg = quality.sample(raw); if (msg) hud.say(msg);
   hud.update(h, input.state.hasPad, dt, ` · ${quality.preset.name}`);
+  if (!started || menuOpen) compass.setVisible(false);
+  else {
+    compass.setVisible(true);
+    const live = activeEnemies();
+    const al = (ally && ally !== h && !ally.disposed && !ally.parked) ? ally : null;
+    compass.sync(live, al, combat.lockTarget());
+    compass.update(cam.yaw, h.pos);
+  }
   if (!noRender) render();
 }
 frame();
 // debug/screenshot hook
 window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, get enemy() { return villains[0]; }, get focus() { return combat.focus(heroes[idx], cam.forward); },
   solo(on = true) { const B = villains[1]; if (on) { combat.reset(B, heroes[idx].pos.clone().add(new THREE.Vector3(2500, 0, 2500)).setY(0)); B.parked = true; } else { B.parked = false; combat.respawnNear(B, heroes[idx]); } }, // tests: park villain B far away
-  get other() { return heroes[idx === 0 || idx === 1 ? idx ^ 1 : 0]; }, hud, camera, get active() { return heroes[idx]; }, switchHero, setCharacter, setAlly,
+  get other() { return heroes[idx === 0 || idx === 1 ? idx ^ 1 : 0]; }, hud, compass, camera, get active() { return heroes[idx]; }, switchHero, setCharacter, setAlly,
   input, get renderer() { return renderer; }, get composer() { return composer; }, quality, begin, step, render, diag, gfx, hardRebuild, rebuildGpuResources, probeFrame,
   setPaused(v) { paused = v; }, get paused() { return paused; }, get menuOpen() { return menuOpen; },
   openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect,
