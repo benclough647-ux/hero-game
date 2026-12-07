@@ -6,6 +6,7 @@ import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { sonicBoomSound, jetSound, fireBoomSound, whooshSound, windSound } from './audio.js';
 import { Particles } from './effects.js';
+import { buildSprintClips } from './sprint.js';
 // Hero definitions: game-ready GLB models (with primitive fallback), procedural whole-body poses,
 // and traversal physics. Capes are part of the GLBs; the old verlet capes stay on the fallback only.
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
@@ -392,7 +393,7 @@ export async function preloadHeroModels(onProgress, renderer) {
   return result;
 }
 
-const SKIN_LOOPS = new Set(['idle', 'run', 'air', 'fly_hover', 'fly_fast', 'fly_boost', 'tackle', 'fall', 'down', 'sprint_super', 'leg_grabbed_hang']);
+const SKIN_LOOPS = new Set(['idle', 'run', 'run_sprint', 'air', 'fly_hover', 'fly_fast', 'fly_boost', 'tackle', 'fall', 'down', 'sprint_super', 'leg_grabbed_hang']);
 // clips whose playhead is driven from game state (attack timers, knockback, get-up progress)
 const SKIN_DRIVEN = new Set(['blast', 'punch', 'hit', 'getup', 'crouch', 'counter_kick', 'counter_slam', 'land_boom', 'leg_grab_spin', 'leg_counter_curl_punch']);
 // rival AI moves a little faster than the player on the same hero (run / sprint / flight / boost / tackle)
@@ -615,6 +616,7 @@ function buildHands(B, scene, A, k) {
 }
 
 export class Hero {
+  static legacyRun = typeof location !== "undefined" && /[?&]oldrun\b/.test(location.search); // ?oldrun: the pre-t164u retargeted run clip (review / revert)
   static bodyShapeHooks = {}; // key -> { morphs, bones } for a later Thrug-only body shape; empty until dropped in
   constructor(key, scene, effects) {
     this.key = key; this.def = HERO_DEFS[key]; this.fx = effects; this.scene = scene;
@@ -797,6 +799,11 @@ export class Hero {
     const mixer = new THREE.AnimationMixer(scene);
     const clips = Object.fromEntries(gltf.animations.map(c => [c.name, c]));
     if (clips.getup) { const c = clips.getup.clone(); c.name = 'crouch'; clips.crouch = c; }
+    // clean athletic run + sprint (t164u), keyframed from this rig's bind pose; ?oldrun keeps the old retargeted clip
+    if (clips.run && !Hero.legacyRun) {
+      const sc = buildSprintClips(scene, B, clips.run, { armSpread: this.def.sprintArmSpread ?? (this.def.style === 'fire' || this.def.scaleRig ? 11 : 6) });
+      if (sc) { clips.run = sc.run; clips.run_sprint = sc.run_sprint; }
+    }
     const actions = {}, w = {};
     for (const [name, clip] of Object.entries(clips)) {
       const a = mixer.clipAction(clip);
@@ -862,11 +869,16 @@ export class Hero {
       if (this.state === 'ground') {
         const run = Math.min(1, hs / 6); tgt.idle = 1 - run; tgt.run = run;
         if (has('run')) acts.run.setEffectiveTimeScale(THREE.MathUtils.clamp(hs / (this.def.style === 'fire' ? 13 : 15), 0.7, 1.7));
+        if (has('run_sprint')) { // run -> sprint form as speed rises from run to boost-sprint speed; both loops share one clock
+          const mv = this.mv || this.def, s = THREE.MathUtils.smoothstep(hs, mv.run * 1.02, mv.run + (mv.sprint - mv.run) * 0.6);
+          tgt.run = run * (1 - s); tgt.run_sprint = run * s;
+          acts.run_sprint.time = acts.run.time; acts.run_sprint.setEffectiveTimeScale(acts.run.getEffectiveTimeScale());
+        }
         if (this.superSprint && has('sprint_super')) { // super sprint: forward lean + pumping arms, cadence follows speed
-          const sr = THREE.MathUtils.clamp((hs - 8) / 18, 0, 1); tgt.idle *= 1 - sr; tgt.run *= 1 - sr; tgt.sprint_super = sr;
+          const sr = THREE.MathUtils.clamp((hs - 8) / 18, 0, 1); tgt.idle *= 1 - sr; tgt.run *= 1 - sr; if (tgt.run_sprint) tgt.run_sprint *= 1 - sr; tgt.sprint_super = sr;
           acts.sprint_super.setEffectiveTimeScale(THREE.MathUtils.clamp(hs / 34, 0.8, 1.9));
         }
-        if (this.charge > 0 && has('crouch')) { const c = Math.min(1, this.charge * 2); tgt.idle *= 1 - c; tgt.run *= 1 - c; tgt.crouch = c; drive('crouch', 0.42); }
+        if (this.charge > 0 && has('crouch')) { const c = Math.min(1, this.charge * 2); tgt.idle *= 1 - c; tgt.run *= 1 - c; if (tgt.run_sprint) tgt.run_sprint *= 1 - c; tgt.crouch = c; drive('crouch', 0.42); }
       } else if (this.state === 'air') tgt.air = 1;
       else if (act && act.beam) { tgt.fly_hover = 1; } // beam in flight: the body stands upright, so drop the cruise pose (Centurion's raised fist) and brace in the hover stance
       else if (has('fly_boost')) { const bz = this.boostBlend; tgt.fly_hover = 1 - fb; tgt.fly_fast = fb * (1 - bz); tgt.fly_boost = fb * bz; } // Tiger: hover -> cruise -> full burn
