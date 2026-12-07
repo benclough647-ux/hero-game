@@ -91,7 +91,7 @@ export const CHOKE = { hold: 5, chargeT: 1.0, spinT: 0.85, spinTurns: 1.5, throw
 export const EYE = { charge: 0.16, min: 0.35, max: 1.8, dps: 24, range: 300, hitR: 1.6, snap: 0.9 };
 // Tiger roar beam: a fire beam from the mouth that uses exactly the eye beam's aim, march, hit test (hitR), damage and push; Tiger keeps his
 // own timings / dps (same numbers as before: charge 0.24, hold 0.4..1.8 s, 24 dps). `rad` is the visual outer flame radius (m).
-export const ROAR = { charge: 0.24, min: 0.4, max: 1.8, dps: 24, range: 300, hitR: EYE.hitR, snap: 0.86, rad: 0.62 };
+export const ROAR = { charge: 0.24, min: 0.4, max: 1.8, dps: 24, range: 300, hitR: EYE.hitR, snap: 0.86, rad: 0.9 };
 // grab counter (player only, Y while held in the rival's choke grab): Centurion double-foot kick / Tiger arm-grab overhead slam
 export const COUNTER = { invuln: 0.9,
   kick: { dur: 0.9, hitAt: 0.25, flipAt: 0.32, flipDur: 0.55, dmg: 38, speed: 230, up: 0.22, push: 22 },
@@ -188,7 +188,7 @@ void main() {
   float fade = smoothstep(0.0, 0.5, vz) * smoothstep(0.0, 0.9, len - vz);
   float f = clamp(n * 1.5 - 0.1, 0.0, 1.0);
   vec3 col = f < 0.5 ? mix(c0, c1, f * 2.0) : mix(c1, c2, (f - 0.5) * 2.0);
-  float a = (0.45 + 0.55 * f) * pow(facing, 0.9) * fade * op;
+  float a = (0.28 + 0.72 * f) * pow(facing, 0.9) * fade * op;
   gl_FragColor = vec4(col, a);
 }`;
 
@@ -218,12 +218,13 @@ export class Combat {
       for (let i = 0; i < p.count; i++) { const row = Math.round((p.getY(i) + 0.5) * (nr - 1)); p.setXYZ(i, p.getX(i), p.getZ(i), ROAR_ZS[row]); }
       zg.computeBoundingSphere(); zg.boundingSphere.radius = 400; }
     const C3 = (r, g, b) => new THREE.Color(r, g, b);
-    const mkBeam = (rad, c0, c1, c2, op, scale, wob) => new THREE.Mesh(zg, new THREE.ShaderMaterial({
+    const mkBeam = (rad, c0, c1, c2, op, scale, wob, add) => new THREE.Mesh(zg, new THREE.ShaderMaterial({
       uniforms: { t: { value: 0 }, len: { value: 30 }, rad: { value: rad }, wob: { value: wob }, op: { value: op }, scale: { value: scale }, c0: { value: c0 }, c1: { value: c1 }, c2: { value: c2 } },
-      vertexShader: ROAR_VS, fragmentShader: ROAR_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
-    this.roarCones = [mkBeam(ROAR.rad, C3(0.55, 0.06, 0.0), C3(1.0, 0.36, 0.03), C3(1.0, 0.62, 0.12), 0.8, 0.2, 1),
-      mkBeam(ROAR.rad * 0.5, C3(0.8, 0.28, 0.02), C3(1.0, 0.62, 0.1), C3(1.0, 0.85, 0.4), 0.85, 0.3, 0.6),
-      mkBeam(ROAR.rad * 0.2, C3(1.0, 0.8, 0.45), C3(1.0, 0.95, 0.75), C3(1.0, 1.0, 1.0), 1.0, 0.45, 0.4)];
+      vertexShader: ROAR_VS, fragmentShader: ROAR_FS, transparent: true, depthWrite: false, blending: add ? THREE.AdditiveBlending : THREE.NormalBlending, side: THREE.DoubleSide }));
+    // outer + mid layers blend normally (so the orange stays orange over a bright sky); the core is additive and burns to white
+    this.roarCones = [mkBeam(ROAR.rad, C3(0.62, 0.07, 0.0), C3(1.0, 0.32, 0.02), C3(1.0, 0.55, 0.08), 0.8, 0.2, 1, false),
+      mkBeam(ROAR.rad * 0.5, C3(1.0, 0.36, 0.02), C3(1.0, 0.6, 0.08), C3(1.0, 0.82, 0.3), 0.7, 0.3, 0.6, false),
+      mkBeam(ROAR.rad * 0.2, C3(1.0, 0.75, 0.4), C3(1.0, 0.93, 0.7), C3(1.0, 1.0, 1.0), 1.0, 0.45, 0.4, true)];
     for (const m of this.roarCones) { m.visible = false; m.frustumCulled = false; m.renderOrder = 6 + this.roarCones.indexOf(m) * 0.1; scene.add(m); }
     this.cFire0 = new THREE.Color(6, 3.4, 0.9); this.cFire1 = new THREE.Color(3, 0.35, 0.04);
     this.cGold0 = new THREE.Color(7, 6, 3.5); this.cGold1 = new THREE.Color(2.5, 1.6, 0.4);
