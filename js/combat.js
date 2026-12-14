@@ -670,7 +670,7 @@ export class Combat {
     }
     if (inp && !player.ko && !enemy && inp.blastPressed && player.def.tornado) this.startTornado(player, this.ally && this.ally !== player ? null : null);
     // the player's move resolves against its target, or (untargeted) the nearest villain; each villain only fights the player
-    this.ramCheck(dt, player, enemies);
+    if (!player.tossLock) this.ramCheck(dt, player, enemies);
     setWorldSfx(false); if (player.action) this.actionStep(dt, player, this.foeFor(player) || this.ally);
     setWorldSfx(true); for (const e of enemies) this.actionStep(wdt, e, this.prey(e, wdt) || player);
     if (this.ally && this.ally !== player && !this.ally.disposed && !this.ally.parked && !this.ally.ko) {
@@ -681,7 +681,7 @@ export class Combat {
     const odt = o => o && o !== player ? wdt : dt; // beams run on their owner's clock
     this.updateBeam(odt(this.beam?.owner)); this.updateEyeBeam(odt(this.eyeBeam?.owner));
     for (const h of all) { const hdt = h === player ? dt : wdt; setWorldSfx(h !== player);
-      if (h.ragdoll) this.ragdollStep(hdt, h);
+      if (h.ragdoll && !h.tossHeld) this.ragdollStep(hdt, h); // (held by the player for the ally toss: pinned by allytoss.js)
       if (h.grabbedBy) this.carryStep(h.grabbedBy, h);
       if (h.legGrabbedBy) this.legSwingStep(wdt, h.legGrabbedBy, h); // the villain's swing (world time)
       if (h.slammedBy) this.slamCarry(h.slammedBy, h);
@@ -700,6 +700,7 @@ export class Combat {
   }
   actionStep(dt, a, b) {
     const act = a.action; if (!act) return;
+    if (act.toss) return; // ally toss (allytoss.js) drives these poses itself
     if (act.type === 'finisher') { this.finisherStep(dt, a); return; }
     if (act.type === 'tornado') { this.tornadoStep(dt, a, b); return; }
     if (act.type === 'counter' && act.rate) act.t += dt * (act.rate - 1); // (sped-up counter: combat.update already added dt)

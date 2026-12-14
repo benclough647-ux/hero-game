@@ -45,19 +45,29 @@ export class HUD {
   counter(show, enemy, camera, dt) {
     if (!this.cEl) { this.cEl = document.getElementById('counterY'); this.cv = null; }
     if (!this.cEl) return;
+    this.counterVisible = this.anchor(this.cEl, show && !!enemy, enemy, camera, enemy ? (this.cv || (this.cv = enemy.pos.clone())) : null);
+  }
+  // ally toss: the same prompt (B, "THROW") over your ally while they tumble after a hit
+  allyToss(show, ally, camera, pad) {
+    if (!this.tEl) { this.tEl = document.getElementById('tossB'); this.tv = null; this.tPad = null; }
+    if (!this.tEl) return;
+    if (show && this.tPad !== pad) { this.tPad = pad; this.tEl.firstElementChild.textContent = pad ? 'B' : 'E'; }
+    this.tossVisible = this.anchor(this.tEl, show && !!ally, ally, camera, ally ? (this.tv || (this.tv = ally.pos.clone())) : null);
+  }
+  anchor(el, show, enemy, camera, p) {
     let vis = false;
     if (show) {
-      const head = enemy.anim?.B?.('head'), p = this.cv || (this.cv = enemy.pos.clone());
+      const head = enemy.anim?.B?.('head');
       if (head) { enemy.rig.root.updateMatrixWorld(true); head.getWorldPosition(p); } else p.copy(enemy.pos).setY(enemy.pos.y + enemy.def.height);
       p.y += 0.55 * enemy.def.height / 1.83;
       p.project(camera);
       if (p.z < 1 && Math.abs(p.x) < 1.2 && Math.abs(p.y) < 1.2) {
         const x = THREE_clamp((p.x * 0.5 + 0.5) * innerWidth, 40, innerWidth - 40), y = THREE_clamp((-p.y * 0.5 + 0.5) * innerHeight, 70, innerHeight - 20);
-        this.cEl.style.left = x.toFixed(1) + 'px'; this.cEl.style.top = y.toFixed(1) + 'px'; vis = true;
+        el.style.left = x.toFixed(1) + 'px'; el.style.top = y.toFixed(1) + 'px'; vis = true;
       }
     }
-    const d = vis ? 'block' : 'none'; if (this.cEl.style.display !== d) this.cEl.style.display = d;
-    this.counterVisible = vis;
+    const d = vis ? 'block' : 'none'; if (el.style.display !== d) el.style.display = d;
+    return vis;
   }
   toggle() { this.visible = !this.visible; this.root.style.display = this.hint.style.display = this.visible ? 'block' : 'none'; }
   // slow-motion screen cue (CSS overlay, so it works with post-processing off too): cool blue vignette (no backdrop-filter: too costly on Xbox),

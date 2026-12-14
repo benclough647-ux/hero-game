@@ -18,6 +18,7 @@ import { HUD } from './hud.js';
 import { Compass } from './compass.js';
 import { QualityManager } from './quality.js';
 import { Combat, DODGE } from './combat.js';
+import { AllyToss, ALLY_TOSS } from './allytoss.js';
 import { Diag, estimateTextureMemory } from './diag.js';
 import { verifyCanvasTextures, restamp } from './texguard.js';
 
@@ -773,11 +774,13 @@ function gpuMemory() {
   return { geometries: m.geometries, textures: m.textures };
 }
 const lockPt = new THREE.Vector3();
-const free = h => !h.ragdoll && !h.grabbedBy && !h.slammedBy && !h.legGrabbedBy;
+const free = h => !h.ragdoll && !h.grabbedBy && !h.slammedBy && !h.legGrabbedBy && !h.tossLock; // (ally toss: allytoss.js moves both bodies)
 // Y: extreme slow motion for the world (villains, their attacks, projectiles, particles, debris, traffic); the hero
 // you play and the camera keep real time. Eased in/out over ~0.3 s. While a villain holds you, Y is the counter instead.
 const SLOWMO = { rate: 0.1, ease: 9 };
-const slow = { on: false, rate: 1, toggles: 0, heldT: 0, byDodge: false, dodgeT: 0 };
+const slow = { on: false, rate: 1, toggles: 0, heldT: 0, byDodge: false, dodgeT: 0, force: false };
+// ally toss (B over a tumbling ally): forces world slow motion for the sequence without touching the Y toggle
+const toss = new AllyToss(combat, { onSlow: on => { if (slow.force === on) return; slow.force = on; if (!slow.on) slowmoSound(on); } });
 // lock-on dodge that actually evades an attack: world slow motion for a short counter window (Y slow-mo already on: it just stays on)
 combat.onDodge = () => { if (slow.on && !slow.byDodge) return; slow.byDodge = true; slow.dodgeT = DODGE.slowT; if (!slow.on) { slow.on = true; slow.toggles++; slowmoSound(true); hud.say('Dodge! Counter'); } };
 function setSlowmo(on) { if (slow.on === on) return; slow.on = on; slow.toggles++; slowmoSound(on); hud.say(on ? 'Slow motion' : 'Normal speed'); }
@@ -787,7 +790,7 @@ function canToggleSlowmo(P, dt) { // not while held / thrown, nor for 0.6 s afte
 }
 function stepSlowmo(dt) { // ease the world clock in log space so 1 -> 0.1 feels even
   if (slow.byDodge) { slow.dodgeT -= dt; if (slow.dodgeT <= 0) { slow.byDodge = false; if (slow.on) { slow.on = false; slow.toggles++; slowmoSound(false); } } }
-  const target = slow.on ? SLOWMO.rate : 1, k = 1 - Math.exp(-dt * SLOWMO.ease);
+  const target = slow.on || slow.force ? SLOWMO.rate : 1, k = 1 - Math.exp(-dt * SLOWMO.ease);
   slow.rate = Math.exp(Math.log(slow.rate) + (Math.log(target) - Math.log(slow.rate)) * k);
   if (Math.abs(slow.rate - target) < 0.002) slow.rate = target;
   setWorldRate(slow.rate); hud.slowmo((1 - slow.rate) / (1 - SLOWMO.rate));
@@ -810,7 +813,7 @@ function separateEnemies(wdt) {
 function combatFrame(dt, inp) {
   combat.prepareInput(dt, inp); // bumper tap vs hold
   const cur = heroes[idx];
-  if (inp?.swapPressed && !cur.grabbedBy && !cur.legGrabbedBy && !cur.slammedBy && cur.action?.type !== 'counter') switchHero(); // Tab / Q debug
+  if (inp?.swapPressed && !toss.active && !cur.grabbedBy && !cur.legGrabbedBy && !cur.slammedBy && cur.action?.type !== 'counter') switchHero(); // Tab / Q debug
   const P = heroes[idx];
   // prey() / aiInput run before combat.update(), so publish the current player and ally first.
   // Otherwise a just-swapped hero leaves this.player pointing at the parked previous character,
@@ -818,7 +821,9 @@ function combatFrame(dt, inp) {
   combat.player = P;
   Hero.audioHero = P; // before update()/animate(), so flight wind matches the hero you control
   combat.ally = (ally && ally !== P && !ally.disposed && !ally.parked) ? ally : null;
-  if (canToggleSlowmo(P, dt) && inp?.yPressed) { if (slow.byDodge) slow.byDodge = false; else setSlowmo(!slow.on); } // Y during a dodge window: keep the slow motion on // (grabbed: combat.update turns Y into the counter)
+  // B over a ragdolled ally: the ally toss (B no longer ends flight / does anything else this frame)
+  if (inp?.cancelPressed && toss.available(P, combat.ally)) { toss.start(P, combat.ally); inp = { ...inp, cancelPressed: false, cancel: false }; }
+  if (!toss.active && canToggleSlowmo(P, dt) && inp?.yPressed) { if (slow.byDodge) slow.byDodge = false; else setSlowmo(!slow.on); } // Y during a dodge window: keep the slow motion on // (grabbed: combat.update turns Y into the counter)
   stepSlowmo(dt); const wdt = dt * slow.rate; // world time
   if (free(P)) P.update(dt, P.ko ? NOINP : inp, cam, city);
   setWorldSfx(true);
@@ -837,16 +842,17 @@ function combatFrame(dt, inp) {
     if (free(v)) v.update(wdt, ai, v.aiCam, city);
   }
   if (ally && ally !== P && !ally.disposed && !ally.parked) {
-    const ai = combat.allyInput(wdt, ally, P);
+    const ai = ally.tossLock ? NOINP : combat.allyInput(wdt, ally, P);
     if (free(ally)) ally.update(wdt, ai, ally.aiCam, city);
   }
   setWorldSfx(false);
   const live = activeEnemies().filter(v => !v.entranceT); // tests can park a villain out of the fight; disposed / unlocked C are excluded
   combat.ally = (ally && ally !== P && !ally.disposed && !ally.parked) ? ally : null;
-  combat.update(dt, P, live, P.ko ? null : inp, cam.forward, wdt);
+  combat.update(dt, P, live, P.ko || P.tossLock ? null : inp, cam.forward, wdt);
+  toss.step(dt, P, combat.ally);
   combat.updateLock(dt, P, live, inp);
   const L = combat.lockTarget(); cam.lockTarget = L ? combat.chest(L, lockPt) : null;
-  for (const h of [P, ...villains, ally].filter(Boolean)) if (!h.disposed && !free(h)) h.animate(h === P ? dt : wdt, 0);
+  for (const h of [P, ...villains, ally].filter(Boolean)) if (!h.disposed && !free(h)) h.animate(h === P || h.tossRT ? dt : wdt, 0);
   for (const v of villains) if (v.legGrabbing) combat.attachLeg(v); // leg grab: ankle pinned to the palm after both poses are evaluated
   if (ally?.legGrabbing) combat.attachLeg(ally);
   // KO / wave cycle: a starter only auto-respawns if the other is not in the fight (parked /
@@ -897,6 +903,7 @@ function combatFrame(dt, inp) {
   hud.grab(combat.grabState(P, barList), input.state.hasPad, P.def.style === 'fire');
   const G = [...barList, ally].filter(Boolean).find(v => v.grabbing === P || v.legGrabbing === P);
   hud.counter(!!G && combat.canCounter(P), G || barList[0], camera, dt); // Y prompt over the grabber's head
+  hud.allyToss(toss.available(P, combat.ally), combat.ally, camera, input.state.hasPad); // B prompt over the tumbling ally
   hud.telegraph(combat.warningState(camera)); // faint yellow 1.2 s wind-up (CSS + sprite; works with post-processing off)
 }
 const clock = new THREE.Clock();
@@ -971,4 +978,4 @@ window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, ge
     villains.push(e); everyone.push(e); combat.brainOf(e);
     return e;
   },
-  scene, THREE, gpuProfile, slow, setSlowmo, SLOWMO, traffic, fx, tick, get contextLosses() { return contextLosses; }, prewarm, get ready() { return assetsReady; }, markReady };
+  scene, THREE, gpuProfile, slow, setSlowmo, toss, ALLY_TOSS, SLOWMO, traffic, fx, tick, get contextLosses() { return contextLosses; }, prewarm, get ready() { return assetsReady; }, markReady };
