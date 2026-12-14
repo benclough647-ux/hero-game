@@ -199,7 +199,7 @@ export const HERO_DEFS = {
 // Sprinting into a building runs straight up it (wallRun). Grabs stay on the ground; his 'drive' out of the hold is a run with
 // both hands round the enemy's neck instead of the flying tackle. Counter = Centurion's double kick at kickRate x speed.
 HERO_DEFS.blackFeud = { name: 'BLACK FEUD', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'speed', tackleSpeed: 90, mass: 1.0,
-  noFly: true, lightning: true, doubleSprint: 2, wallRun: true, kickRate: 2, carryT: 1.6, flyHand: 'fist', thumbTuck: [0.5, 0.3, 0, 0], sprintArmSpread: 6, source: 'villainA' };
+  noFly: true, lightning: true, doubleSprint: 2, wallRun: true, kickRate: 2, carryT: 1.6, punchKbMul: 0.5, /* Ben t251u: his punches knock back half as hard as Villain A's (knockback only, damage unchanged) */ flyHand: 'fist', thumbTuck: [0.5, 0.3, 0, 0], sprintArmSpread: 6, source: 'villainA' };
 export const PLAYABLE = ['tiger', 'centurion'];
 export const VILLAINS = ['villainA', 'villainB'];
 

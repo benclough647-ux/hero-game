@@ -996,7 +996,7 @@ export class Combat {
         const hp = this.chest(b, V());
         this.releaseGrab(a); act.t = act.dur - 0.3; // keep the follow-through pose briefly
         this.damage(b, 12 + 33 * c, a, 'chargedPunch', { charge: +c.toFixed(2) }); this.punchSfx(0.5 + 0.5 * c, a, b);
-        b.vel.copy(dir).multiplyScalar((80 + 180 * c) / b.def.mass); this.startRagdoll(b, 14);
+        b.vel.copy(dir).multiplyScalar(this.punchKb(a, 80 + 180 * c) / b.def.mass); this.startRagdoll(b, 14); // punchKb: per-hero punch knockback scale
         this.fx.shockwaveOriented?.(hp, dir, fire ? 0xff8a30 : 0xfff2c8, 18 + 45 * c, 0.6, 0.85);
         this.fx.shockwave(hp.clone().setY(Math.max(0, hp.y - 1)), fire ? 0xff7020 : 0xe8e2d0, 15 + 30 * c);
         this.fx.flash(hp, fire ? 0xff7020 : 0xfff0c0, 80 + 120 * c, 0.4);
@@ -1121,7 +1121,7 @@ export class Combat {
   }
   // Enemy Thrug only: scale punch-type launch speed. Returns a finite speed (0 if the input was not).
   punchKb(a, speed) {
-    const s = speed * (this.isEnemyThrug(a) ? C_ENEMY_KB.mul : 1);
+    const s = speed * (this.isEnemyThrug(a) ? C_ENEMY_KB.mul : 1) * (a?.def?.punchKbMul ?? 1); // per-hero punch knockback scale (Black Feud 0.5)
     return Number.isFinite(s) ? s : 0;
   }
   canCounter(h) {
