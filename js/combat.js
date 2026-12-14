@@ -46,7 +46,7 @@ export const VILLAIN_ATK = {
   grabRange: 22, grabMin: 3, tackleRange: 48, tackleMin: 6,
 };
 // SWAT grunts (Ben): basic humans. On foot, punch only, 1 HP (heroes.js def), their punches do zero damage and only shove,
-// and they are shoved a third as far as other enemies (def.mass 3). Short wind-up with no yellow warning (they can't hurt you), a short
+// and they are knocked back / fly just as far as other enemies (def.mass 1.0, Ben t200u). Short wind-up with no yellow warning (they can't hurt you), a short
 // step-in instead of the villains' lunge, at most `maxPunchers` swinging at once, `gap` s between swings, a ~`reach` m punch.
 export const SWAT = { telegraph: 0.45, lunge: { speed: 15, max: 4, turn: 10 }, reach: 3.2, maxPunchers: 3, gap: 0.3, think0: 0.35, think1: 0.8, chance: 0.6, shove: 5, sep: 2.4, stand: 2.3 };
 export function chooseVillainAttack(r = Math.random()) {
@@ -94,9 +94,9 @@ export const TACKLE = { assistCone: 0.5, assistRange: 220, lockTurn: 16, assistT
 export const CHOKE = { hold: 5, chargeT: 1.0, spinT: 0.85, spinTurns: 1.5, throwSpeed: 220, driveStick: 0.6 };
 // Centurion eye beam (player only): charge-up, sustained beam while RT is held, push + tumble scaled by beam time
 export const EYE = { charge: 0.16, min: 0.35, max: 1.8, dps: 24, range: 300, hitR: 1.6, snap: 0.9 };
-// Tiger roar blast (player only): same push / damage / ragdoll as the eye beam, but a wide cone of fire from the mouth.
-// The cone radius at distance d is r0 + spread*d; anything whose body overlaps it is hit.
-export const ROAR = { charge: 0.24, min: 0.4, max: 1.8, dps: 24, range: 140, r0: 0.3, spread: 0.13, body: 0.7, snap: 0.86 };
+// Tiger roar beam: a fire beam from the mouth that uses exactly the eye beam's aim, march, hit test (hitR), damage and push; Tiger keeps his
+// own timings / dps (same numbers as before: charge 0.24, hold 0.4..1.8 s, 24 dps). `rad` is the visual outer flame radius (m).
+export const ROAR = { charge: 0.24, min: 0.4, max: 1.8, dps: 24, range: 300, hitR: EYE.hitR, snap: 0.86, rad: 0.9 };
 // grab counter (player only, Y while held in the rival's choke grab): Centurion double-foot kick / Tiger arm-grab overhead slam
 export const COUNTER = { invuln: 0.9,
   kick: { dur: 0.9, hitAt: 0.25, flipAt: 0.32, flipDur: 0.55, dmg: 38, speed: 230, up: 0.22, push: 22 },
@@ -167,30 +167,33 @@ function makeWarnGlow() {
   const s = new THREE.Sprite(mat); s.scale.set(4.6, 5.6, 1); s.visible = false; s.frustumCulled = false; s.renderOrder = 8; return s;
 }
 
-const ROAR_VS = `uniform float r0, r1, len, t; varying float vz; varying vec3 vP; varying vec3 vN; varying vec3 vV;
+// Tiger's fire beam: three nested additive cylinders (orange flame / yellow mid / white-hot core) sharing one cheap shader.
+// Segments are laid out in metres (dense at the mouth, sparse far out) and clamped to the beam length, so the flare at the mouth
+// is smooth at any length. LDR colours (no post-processing, no tone mapping on a ShaderMaterial).
+const ROAR_ZS = [0, 0.25, 0.6, 1.1, 1.8, 2.8, 4.5, 7, 11, 18, 30, 55, 100, 180, 300];
+const ROAR_VS = `uniform float rad, len, t, wob; varying float vz; varying vec3 vP; varying vec3 vN; varying vec3 vV;
 void main() {
-  vec3 p = position; float z = p.z, a = atan(p.y, p.x);
-  float r = mix(r0, r1, pow(z, 0.8)) * (1.0 + 0.13 * sin(z * len * 0.3 - t * 17.0 + a * 3.0) + 0.07 * sin(z * len * 0.7 - t * 29.0 - a * 5.0));
-  vN = normalize(mat3(modelMatrix) * vec3(p.xy, 0.0));
-  p.xy *= r; p.z = z * len; vz = z; vP = vec3(cos(a), sin(a), z * len);
-  vec4 wp = modelMatrix * vec4(p, 1.0); vV = normalize(cameraPosition - wp.xyz);
+  float zm = min(position.z, len); float a = atan(position.y, position.x);
+  float flare = mix(0.18, 1.0, smoothstep(0.0, 2.4, zm));
+  float r = rad * flare * (1.0 + wob * (0.10 * sin(zm * 0.9 - t * 31.0 + a * 2.0) + 0.06 * sin(zm * 2.3 - t * 47.0 - a * 3.0)));
+  vN = normalize(mat3(modelMatrix) * vec3(position.xy, 0.0));
+  vz = zm; vP = vec3(position.xy, zm);
+  vec4 wp = modelMatrix * vec4(position.xy * r, zm, 1.0); vV = normalize(cameraPosition - wp.xyz);
   gl_Position = projectionMatrix * viewMatrix * wp;
 }`;
-const ROAR_FS = `uniform float t, op, hot; varying float vz; varying vec3 vP; varying vec3 vN; varying vec3 vV;
+const ROAR_FS = `uniform float t, len, op, scale; uniform vec3 c0, c1, c2; varying float vz; varying vec3 vP; varying vec3 vN; varying vec3 vV;
 float h(vec3 p) { return fract(sin(dot(p, vec3(127.1, 311.7, 74.7))) * 43758.5453); }
 float n3(vec3 p) { vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
   return mix(mix(mix(h(i), h(i + vec3(1,0,0)), f.x), mix(h(i + vec3(0,1,0)), h(i + vec3(1,1,0)), f.x), f.y),
              mix(mix(h(i + vec3(0,0,1)), h(i + vec3(1,0,1)), f.x), mix(h(i + vec3(0,1,1)), h(i + vec3(1,1,1)), f.x), f.y), f.z); }
-float fbm(vec3 p) { float v = 0.0, a = 0.5; for (int i = 0; i < 4; i++) { v += a * n3(p); p *= 2.07; a *= 0.5; } return v; }
 void main() {
-  vec3 q = vec3(vP.xy * 1.6, vP.z * 0.22 - t * 11.0);
-  float n = fbm(q + vec3(0.0, 0.0, fbm(q * 0.7 + t) * 1.5));
+  vec3 q = vec3(vP.xy * 1.7, vz * scale - t * 13.0);
+  float n = 0.55 * n3(q) + 0.3 * n3(q * 2.1 + 7.3) + 0.15 * n3(q * 4.3 - 3.1);
   float facing = abs(dot(normalize(vN), normalize(vV)));
-  float fade = smoothstep(1.0, 0.72, vz) * smoothstep(0.0, 0.03, vz);
-  float f = clamp(n * 1.9 - 0.45 + hot * 0.35, 0.0, 1.0);
-  vec3 col = mix(vec3(1.2, 0.12, 0.01), vec3(2.8, 0.9, 0.12), f);
-  col = mix(col, vec3(3.6, 2.4, 0.9), smoothstep(0.7, 1.0, f) * (0.3 + 0.7 * hot));
-  float a = f * mix(0.3, 1.0, pow(facing, 1.1)) * fade * op * (hot > 0.5 ? 0.85 : 0.7);
+  float fade = smoothstep(0.0, 0.5, vz) * smoothstep(0.0, 0.9, len - vz);
+  float f = clamp(n * 1.5 - 0.1, 0.0, 1.0);
+  vec3 col = f < 0.5 ? mix(c0, c1, f * 2.0) : mix(c1, c2, (f - 0.5) * 2.0);
+  float a = (0.28 + 0.72 * f) * pow(facing, 0.9) * fade * op;
   gl_FragColor = vec4(col, a);
 }`;
 
@@ -216,12 +219,19 @@ export class Combat {
     this.eyeMeshes = [0, 1].map(() => { const c = new THREE.Mesh(g, coreM), w = new THREE.Mesh(g, glowM); for (const m of [c, w]) { m.visible = false; m.frustumCulled = false; m.renderOrder = 6; scene.add(m); } return { c, w }; });
     this.eyeGlowM = glowM; this.eyeBeam = null; this._eyes = [V(), V()];
     this.boltBeam = new BoltBeam(scene); this.cRed0 = new THREE.Color(7, 1.2, 0.6); this.cRed1 = new THREE.Color(2.4, 0.08, 0.05); // Black Feud RT: red lightning from both palms (one mesh)
-    // roar blast cone: two additive shader cones (outer roiling fire + hot inner core), radius flares with distance
-    const cg = new THREE.CylinderGeometry(1, 1, 1, 40, 32, true); cg.translate(0, 0.5, 0); cg.rotateX(Math.PI / 2);
-    const mkCone = hot => new THREE.Mesh(cg, new THREE.ShaderMaterial({
-      uniforms: { t: { value: 0 }, r0: { value: 0.3 }, r1: { value: 5 }, len: { value: 30 }, op: { value: 1 }, hot: { value: hot } },
-      vertexShader: ROAR_VS, fragmentShader: ROAR_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
-    this.roarCones = [mkCone(0), mkCone(1)]; for (const m of this.roarCones) { m.visible = false; m.frustumCulled = false; m.renderOrder = 6; scene.add(m); }
+    // roar fire beam: outer orange flame, yellow mid layer, white-hot core (nested additive cylinders, one shader)
+    const zg = new THREE.CylinderGeometry(1, 1, 1, 24, ROAR_ZS.length - 1, true); { const p = zg.attributes.position, nr = ROAR_ZS.length;
+      for (let i = 0; i < p.count; i++) { const row = Math.round((p.getY(i) + 0.5) * (nr - 1)); p.setXYZ(i, p.getX(i), p.getZ(i), ROAR_ZS[row]); }
+      zg.computeBoundingSphere(); zg.boundingSphere.radius = 400; }
+    const C3 = (r, g, b) => new THREE.Color(r, g, b);
+    const mkBeam = (rad, c0, c1, c2, op, scale, wob, add) => new THREE.Mesh(zg, new THREE.ShaderMaterial({
+      uniforms: { t: { value: 0 }, len: { value: 30 }, rad: { value: rad }, wob: { value: wob }, op: { value: op }, scale: { value: scale }, c0: { value: c0 }, c1: { value: c1 }, c2: { value: c2 } },
+      vertexShader: ROAR_VS, fragmentShader: ROAR_FS, transparent: true, depthWrite: false, blending: add ? THREE.AdditiveBlending : THREE.NormalBlending, side: THREE.DoubleSide }));
+    // outer + mid layers blend normally (so the orange stays orange over a bright sky); the core is additive and burns to white
+    this.roarCones = [mkBeam(ROAR.rad, C3(0.62, 0.07, 0.0), C3(1.0, 0.32, 0.02), C3(1.0, 0.55, 0.08), 0.8, 0.2, 1, false),
+      mkBeam(ROAR.rad * 0.5, C3(1.0, 0.36, 0.02), C3(1.0, 0.6, 0.08), C3(1.0, 0.82, 0.3), 0.7, 0.3, 0.6, false),
+      mkBeam(ROAR.rad * 0.2, C3(1.0, 0.75, 0.4), C3(1.0, 0.93, 0.7), C3(1.0, 1.0, 1.0), 1.0, 0.45, 0.4, true)];
+    for (const m of this.roarCones) { m.visible = false; m.frustumCulled = false; m.renderOrder = 6 + this.roarCones.indexOf(m) * 0.1; scene.add(m); }
     this.cFire0 = new THREE.Color(6, 3.4, 0.9); this.cFire1 = new THREE.Color(3, 0.35, 0.04);
     this.cGold0 = new THREE.Color(7, 6, 3.5); this.cGold1 = new THREE.Color(2.5, 1.6, 0.4);
     this.lockOn = false; this.lockLostT = 0; this.lockPop = 0; this.reticle = makeReticle(); scene.add(this.reticle);
@@ -864,7 +874,11 @@ export class Combat {
     a.grabbing = b; b.grabbedBy = a; this.clearWarn(b); b.action = null; b.knockT = 0; b.state = 'air';
     const act = a.action; act.warn = false; act.grabT = 0; act.carryDir = a.aim.clone(); if (act.carryDir.y < -0.3) act.carryDir.y = -0.3; act.carryDir.normalize();
     act.carrySpeed = Math.max(a.mv.tackleSpeed * 1.25, a.vel.length() * 1.15);
-    this.damage(b, 4 + 0.1 * rel, a, 'tackle', { speed: rel });
+    // Ben t200u: the grab itself does no damage when the player or the ally grabs, so SWAT (1 HP) and low-HP enemies can be grabbed;
+    // the grabbed attacks (choke punch, spin throw, drive / wall smash, face slam, throws) still deal their normal damage.
+    // Enemy grabs on the player / ally keep their catch damage.
+    if (a === this.player || (this.ally && a === this.ally)) this.stats.hits.push({ t: this.t, kind: 'grab', amount: 0, speed: rel, target: b.key, attacker: a.key });
+    else this.damage(b, 4 + 0.1 * rel, a, 'tackle', { speed: rel });
     // the tackle ends in a one-handed choke hold: the attacker brakes hard and hangs the victim at arm's length
     if (b.ko) { this.releaseGrab(a); return; }
     // caught mid-tumble (ragdolling from a hit): blend the body out of its tumble into the held pose instead of snapping
@@ -1555,7 +1569,7 @@ export class Combat {
     }
     if (roar && !act.snapped) { act.snapped = true; for (let i = 0; i < 40; i++) this.fx.fire.emit(mid, t3.copy(dir).multiplyScalar(20 + Math.random() * 30).add(t4.set((Math.random() - .5) * 14, (Math.random() - .5) * 14, (Math.random() - .5) * 14)), 0.15 + Math.random() * 0.2, this.cFire0, this.cFire1); /* the snap: burst of flame at the mouth */ if (isP) this.shakeNear(mid, 0.2); }
     act.onT += dt;
-    // march the beam centre line: first building / ground; the target is hit if it overlaps the beam (wide cone for the roar)
+    // march the beam centre line: first building / ground; the target is hit if it overlaps the beam (same for both heroes)
     let len = C.range, hit = null;
     for (let s = 0.5; s < C.range; s += 1.5) {
       const p = t4.copy(mid).addScaledVector(dir, s);
@@ -1567,7 +1581,7 @@ export class Combat {
     for (const v of this.enemies) {
       if (!v || v.ko || v === a || v === this.player) continue;
       const c = this.chest(v, V()), tc = clamp(t1.copy(c).sub(mid).dot(dir), 0, C.range);
-      const hitR = roar ? C.r0 + C.spread * tc + C.body : C.hitR;
+      const hitR = C.hitR; // Tiger's beam uses exactly the eye beam's hit radius
       if (tc < len && t3.copy(mid).addScaledVector(dir, tc).distanceTo(c) < hitR) { len = tc; hit = 'enemy'; cb = c; hv = v; }
     }
     if (hv) { if (act.hitHero && act.hitHero !== hv) act.hitT = 0; act.hitHero = hv; b = hv; }
@@ -1637,24 +1651,22 @@ export class Combat {
     this.eyeGlowM.opacity = 0.45 * fl;
     if (Math.random() < 0.8) this.fx.spark.emit(t2.copy(eyes[0]).lerp(eb.end, Math.random()), t3.set((Math.random() - .5) * 3, (Math.random() - .5) * 3, (Math.random() - .5) * 3), 0.25, this.cGold0, this.cGold1);
   }
-  // roar blast: shader cones from the mouth + roiling fire particles through the cone + heat shimmer above it
+  // roar beam: three nested shader cylinders from the mouth (orange flame / yellow / white-hot core) + a thin stream of embers along it
   updateRoarCone(eb) {
-    const from = this.beamOrigin(eb.owner, t1.clone()), dir = eb.dir, grow = Math.min(1, eb.t / 0.12);
-    const len = Math.max(2, eb.len * grow + (eb.hit === 'enemy' ? 2.5 : 0.5)), r1 = (ROAR.r0 + ROAR.spread * len) * (0.6 + 0.4 * grow);
+    const from = this.beamOrigin(eb.owner, t1.clone()), dir = eb.dir, grow = Math.min(1, eb.t / 0.06);
+    const len = Math.max(1, eb.len + (eb.hit === 'enemy' ? 1.2 : 0.2)), fl = 0.88 + 0.12 * Math.sin(this.t * 70) + 0.08 * Math.random();
     const look = t2.copy(from).add(dir);
     this.roarCones.forEach((m, i) => {
       m.position.copy(from); m.lookAt(look);
-      const u = m.material.uniforms; u.t.value = this.t + i * 3.7; u.len.value = len; u.r0.value = ROAR.r0 * (i ? 0.5 : 1); u.r1.value = r1 * (i ? 0.45 : 1); u.op.value = 0.85 + 0.15 * Math.random();
+      const u = m.material.uniforms; u.t.value = this.t + i * 3.7; u.len.value = len;
+      u.rad.value = ROAR.rad * [1, 0.5, 0.2][i] * grow * (i === 2 ? fl : 0.92 + 0.08 * fl); u.op.value = [0.8, 0.85, 1][i] * (0.9 + 0.1 * fl);
     });
     const up = Math.abs(dir.y) > 0.9 ? V(1, 0, 0) : V(0, 1, 0), sx = t3.crossVectors(dir, up).normalize(), sy = t4.crossVectors(sx, dir).normalize();
-    for (let i = 0; i < 60; i++) {
-      const s = Math.pow(Math.random(), 0.8) * len, r = (ROAR.r0 + ROAR.spread * s) * Math.sqrt(Math.random()) * 0.8, a = Math.random() * 6.283;
+    const n = Math.min(26, 6 + Math.floor(len * 0.5)); // embers streaming off the beam (cheap: capped, shorter beams get fewer)
+    for (let i = 0; i < n; i++) {
+      const s = Math.random() * len, r = ROAR.rad * 0.9 * Math.sqrt(Math.random()), a = Math.random() * 6.283;
       const p = V().copy(from).addScaledVector(dir, s).addScaledVector(sx, Math.cos(a) * r).addScaledVector(sy, Math.sin(a) * r);
-      this.fx.fire.emit(p, V().copy(dir).multiplyScalar(30 + Math.random() * 40).addScaledVector(sx, Math.cos(a) * 6).addScaledVector(sy, Math.sin(a) * 6), 0.12 + Math.random() * 0.2, this.cFire0, this.cFire1);
-    }
-    for (let i = 0; i < 6; i++) { // heat distortion: faint additive shimmer rising off the blast (no smoke)
-      const s = Math.random() * len, p = V().copy(from).addScaledVector(dir, s).addScaledVector(sy, (ROAR.r0 + ROAR.spread * s) * (0.6 + 0.5 * Math.random()));
-      this.fx.fire.emit(p, V((Math.random() - .5) * 2, 3 + Math.random() * 4, (Math.random() - .5) * 2), 0.5 + Math.random() * 0.5, this.cHaze0 || (this.cHaze0 = new THREE.Color(0.32, 0.16, 0.06)), this.cHaze1 || (this.cHaze1 = new THREE.Color(0.06, 0.04, 0.03)));
+      this.fx.fire.emit(p, V().copy(dir).multiplyScalar(14 + Math.random() * 22).addScaledVector(sx, Math.cos(a) * 3).addScaledVector(sy, Math.sin(a) * 3 + 1.5), 0.12 + Math.random() * 0.2, this.cFire0, this.cFire1);
     }
   }
   // ---------- ranged ----------
@@ -2005,10 +2017,12 @@ export class Combat {
     this.burst(cb.clone().addScaledVector(to, -0.4), a, 8, 5);
     return 1;
   }
-  // killed SWAT: a small blood spray from the chest, away from the attacker (effects.blood: a 260-particle pool + a ground stain)
+  // killed SWAT: a bigger, longer blood burst from the chest, away from the attacker (Ben t200u: more blood). effects.swatBlood uses
+  // its own fixed particle pool (no growth, one draw call) + a bigger ground stain, cheap enough for 8 dying at once on Xbox.
   swatBlood(h, att) {
     const dir = V(0, 0.6, 0); if (att && att !== h) { dir.x = h.pos.x - att.pos.x; dir.z = h.pos.z - att.pos.z; dir.y = 0; if (dir.lengthSq() > 1e-4) dir.normalize(); dir.y = 0.6; }
-    this.fx.blood?.(this.chest(h, V()), dir);
+    const c = this.chest(h, V());
+    if (this.fx.swatBlood) this.fx.swatBlood(c, dir); else this.fx.blood?.(c, dir);
   }
 
   // Villain / ally focus: villains sometimes peel off onto the ally (hysteresis so they don't flicker).

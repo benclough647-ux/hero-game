@@ -218,6 +218,29 @@ export class Effects {
     }
     this.lastBlood = { x: p.x, y: p.y, z: p.z };
   }
+  // Bigger, longer blood burst for a killed SWAT (Ben t200u): ~2.5x the droplets of blood(), larger drops (own pool, 1.0 m vs 0.5 m),
+  // faster / wider spray and ~2.5x the lifetime (0.8-1.6 s vs 0.3-0.65 s), plus a bigger ground stain. Fixed 720-particle pool created
+  // on the first SWAT death (8 deaths = 720 droplets at most), one extra draw call, no post-processing: Xbox-safe.
+  swatBlood(p, dir) {
+    if (!this.swatBloodPts) {
+      this.swatBloodPts = new Particles(this.scene, 720, { size: 1.0, opacity: 1, drag: 1.1, additive: false });
+      this.bloodC0 ??= new THREE.Color(0.75, 0.02, 0.03); this.bloodC1 ??= new THREE.Color(0.28, 0.0, 0.01);
+      this.bloodV ??= new THREE.Vector3();
+    }
+    const d = dir && dir.lengthSq() > 1e-6 ? dir.clone().normalize() : new THREE.Vector3(0, 1, 0);
+    for (let i = 0; i < 90; i++) {
+      this.bloodV.copy(d).multiplyScalar(4 + Math.random() * 15);
+      this.bloodV.x += (Math.random() - 0.5) * 12; this.bloodV.y += 3 + Math.random() * 11; this.bloodV.z += (Math.random() - 0.5) * 12;
+      this.swatBloodPts.emit(p, this.bloodV, 0.8 + Math.random() * 0.8, this.bloodC0, this.bloodC1);
+    }
+    if (this.decals && this.decalI != null) { // bigger stain (1.8-2.6 m vs 0.7-1.2 m)
+      const m = this.decals[this.decalI % this.decals.length]; this.decalI = (this.decalI + 1) % this.decals.length;
+      m.position.set(p.x, Math.max(0.02, p.y - 1.2), p.z); m.rotation.x = -Math.PI / 2; m.scale.setScalar(1.8 + Math.random() * 0.8);
+      if (m.material) { m.material.color.setHex(0x5a0000); m.material.opacity = 0.8; m.material.transparent = true; }
+      m.visible = true;
+    }
+    this.lastBlood = { x: p.x, y: p.y, z: p.z };
+  }
   vortex(center, radius = 16, strength = 1, dt = 1 / 60) {
     if (!this.gale) this.gale = new Particles(this.scene, 320, { additive: true, size: 0.85, drag: 0.15 });
     if (!this.galeC0) { this.galeC0 = new THREE.Color(0.75, 0.88, 1.2); this.galeC1 = new THREE.Color(0.25, 0.4, 0.7); this.galeV = new THREE.Vector3(); this.galeP = new THREE.Vector3(); }
@@ -234,6 +257,7 @@ export class Effects {
     this.debris.update(dt, -30); this.spark.update(dt, -12); this.destruction.update(dt);
     if (this.gale) this.gale.update(dt, 2);
     if (this.bloodPts) this.bloodPts.update(dt, -18);
+    if (this.swatBloodPts) this.swatBloodPts.update(dt, -14);
 
     if (this.lightT > 0) { this.lightT -= dt; if (this.lightT <= 0) this.light.intensity = 0; else this.light.intensity *= Math.exp(-dt * 5 / this.lightDur); }
     this.fire.update(dt, 6); this.dust.update(dt, 0.8);

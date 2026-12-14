@@ -190,8 +190,8 @@ export const HERO_DEFS = {
     bodyMorph: { thrug_muscle: 1 }, bodyBones: null }, // modest Thrug-only body morph in villain_a_skinned.glb (Villain A keeps weight 0)  // SWAT grunt (model by Gideon, /workspace/gideon/swat): a basic human. Villain A's skeleton, bone names and clips with its own
   // low-poly mesh (4.4k tris LOD0 / 1.9k LOD1, one material, one 512 texture shared by every clone). Authored on the 1.83 m rig;
   // scaleRig shrinks it to 1.73 m. On foot only (the AI never flies), punch only (combat.swatInput), 1 HP, his punches do no damage,
-  // and mass 3 means he is shoved a third as far as the other enemies. run / sprint are human speeds (the AI gets x1.09: ~9.3 / 12 m/s).
-  swat: { name: 'SWAT', height: 1.73, build: centurionModel, run: 8.5, sprint: 11, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 60, mass: 3,
+  // and mass 1.0 (same as Villain A / B) so he flies just as far as the other enemies when hit (Ben t200u). run / sprint are human speeds (the AI gets x1.09: ~9.3 / 12 m/s).
+  swat: { name: 'SWAT', height: 1.73, build: centurionModel, run: 8.5, sprint: 11, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 60, mass: 1.0,
     villain: true, swat: true, hp: 1, flyPitch: 0.8, flyHand: 'fist', color: '#ff3b3a', scaleRig: true, thumbTuck: [0.5, 0.3, 0, 0] },
 };
 // Black Feud: playable speedster (no flight). Placeholder body = a recoloured clone of Villain A's GLB (js/blackfeud.js).
