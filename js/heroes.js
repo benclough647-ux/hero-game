@@ -245,7 +245,7 @@ const lerpAng = (a, b, t) => { let d = ((b - a + Math.PI) % (Math.PI * 2) + Math
 
 // ---------- game-ready GLB models ----------
 // Rigged + animated heroes (skeleton, skinned body/cape LOD0+LOD1, mohawk on the head bone, 12 clips).
-const SKINNED_FILES = { tiger: './assets/tiger_skinned.glb', centurion: './assets/cent_skinned.glb', villainA: './assets/villain_a_skinned.glb', villainB: './assets/villain_b_skinned.glb', swat: './assets/swat_skinned.glb' };
+const SKINNED_FILES = { tiger: './assets/tiger_skinned.glb', centurion: './assets/cent_skinned.glb', villainA: './assets/villain_a_skinned.glb', villainB: './assets/villain_b_skinned.glb', swat: './assets/swat_skinned.glb', blackFeud: './assets/black_feud_skinned.glb' };
 // Same models with the textures re-encoded as KTX2 / Basis (GPU-compressed: ~1/4 - 1/8 of the texture memory). Built from the files above by
 // tools/ktx2/convert_all.sh (the originals are untouched). If one fails to load (no transcoder / unsupported browser) the original is used;
 // add ?nokx to the URL to skip them entirely.
@@ -258,6 +258,7 @@ const MODEL_FILES = {
   villainA: [0, 1, 2].map(i => `./assets/cent_game_lod${i}_meshopt.glb`), // (no static fallback of their own: Centurion's)
   villainB: [0, 1, 2].map(i => `./assets/cent_game_lod${i}_meshopt.glb`),
   swat: [], // (rigged GLB only: no static fallback; the squad just doesn't spawn if it fails to load)
+  blackFeud: [], // (rigged GLB only: if it fails, prepareBlackFeud falls back to the recoloured Villain A clone)
 };
 
 function prepareMeshes(root) {
@@ -894,7 +895,7 @@ export class Hero {
           tgt.run = run * (1 - s); tgt.run_sprint = run * s;
           acts.run_sprint.time = acts.run.time; acts.run_sprint.setEffectiveTimeScale(acts.run.getEffectiveTimeScale());
         }
-        if (this.superSprint && has('sprint_super')) { // super sprint: forward lean + pumping arms, cadence follows speed
+        if (this.superSprint && has('sprint_super') && !(this.def.doubleSprint && has('run_sprint') && !Hero.legacyRun)) { // super sprint (Black Feud keeps the new athletic run_sprint for sprint + double sprint): forward lean + pumping arms, cadence follows speed
           const sr = THREE.MathUtils.clamp((hs - 8) / 18, 0, 1); tgt.idle *= 1 - sr; tgt.run *= 1 - sr; if (tgt.run_sprint) tgt.run_sprint *= 1 - sr; tgt.sprint_super = sr;
           acts.sprint_super.setEffectiveTimeScale(THREE.MathUtils.clamp(hs / 34, 0.8, 1.9));
         }

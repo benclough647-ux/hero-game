@@ -8,6 +8,7 @@ let kit = null; // source material -> Black Feud material (built once)
 
 function recolour(m) {
   const n = m.name || '';
+  if (/^black_feud/i.test(n)) return m; // his own model (assets/black_feud_skinned.glb) is already painted: black armour, red emissive eyes
   if (/cloth/i.test(n)) { m.visible = false; m.transparent = true; m.opacity = 0; return m; } // cape cloth: hidden
   if (/eye/i.test(n)) {
     if (m.color) m.color.setRGB(1, 0.25, 0.22);
@@ -78,7 +79,7 @@ export class LightningTrail {
     if (!this.visible || this.level <= 0) { this.mesh.visible = false; this.n = 0; return; }
     this.mesh.visible = true;
     this.regenT -= dt; if (this.regenT > 0) return;
-    this.regenT = LIGHTNING.rate; this.stats.regen++;
+    this.regenT = 0; this.stats.regen++; // rebuild every frame: at sprint speed a 30 Hz rebuild left the bolt start up to ~2-4 m behind the feet
     this.build(hero, viewer);
   }
   histAt(age, out) { // position along the recent path, 'age' seconds ago (clamped to the oldest sample)

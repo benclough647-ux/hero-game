@@ -419,9 +419,10 @@ function adoptThrugModel(C) {
 let blackFeud = null;
 function prepareBlackFeud() {
   if (blackFeud && !blackFeud.disposed) return blackFeud;
-  if (!modelCache?.villainA?.skinned) return null; // no GLB (primitive fallback): he stays out of the roster
+  const src = modelCache?.blackFeud?.skinned || modelCache?.villainA?.skinned; // his own GLB (Villain A's skeleton + clips), else the Villain A clone
+  if (!src) return null; // no GLB (primitive fallback): he stays out of the roster
   const F = new Hero('blackFeud', scene, fx);
-  const cloned = cloneSkinnedGltf(modelCache.villainA.skinned);
+  const cloned = cloneSkinnedGltf(src);
   applyBlackFeudLook(cloned.scene);
   if (!F.adoptModels({ skinned: cloned })) return null;
   F.setQuality?.(quality.preset);
