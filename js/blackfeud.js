@@ -16,7 +16,12 @@ function recolour(m) {
   }
   if (/head/i.test(n)) { if (m.color) m.color.multiplyScalar(0.8); return m; }
   // body suit (villain_a_mat): black with red energy lines
-  if (m.color) m.color.setRGB(0.085, 0.08, 0.09);
+  // Villain A's suit is metallic (metalness 1 + metal/rough map): the sky reflection stayed blue-grey however dark the base colour was.
+  // Drop the metal so the base colour shows, and darken it to near-black. Textures stay shared with Villain A.
+  if (m.color) m.color.setRGB(0.018, 0.018, 0.021);
+  if ('metalness' in m) m.metalness = 0;
+  m.metalnessMap = null; m.envMapIntensity = 0.08; // kill the sky reflection that kept him blue-grey
+  if (m.roughness !== undefined) m.roughness = 0.7;
   if (m.emissive) { m.emissive.setRGB(1, 0.06, 0.04); m.emissiveIntensity = 1.5; }
   if ('roughness' in m) m.roughness = Math.min(1, (m.roughness ?? 0.6) * 0.9);
   return m;
