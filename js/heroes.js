@@ -7,6 +7,7 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { sonicBoomSound, jetSound, fireBoomSound, whooshSound, windSound } from './audio.js';
 import { Particles } from './effects.js';
 import { buildSprintClips } from './sprint.js';
+import { LightningTrail } from './blackfeud.js';
 // Hero definitions: game-ready GLB models (with primitive fallback), procedural whole-body poses,
 // and traversal physics. Capes are part of the GLBs; the old verlet capes stay on the fallback only.
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
@@ -193,6 +194,12 @@ export const HERO_DEFS = {
   swat: { name: 'SWAT', height: 1.73, build: centurionModel, run: 8.5, sprint: 11, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 60, mass: 3,
     villain: true, swat: true, hp: 1, flyPitch: 0.8, flyHand: 'fist', color: '#ff3b3a', scaleRig: true, thumbTuck: [0.5, 0.3, 0, 0] },
 };
+// Black Feud: playable speedster (no flight). Placeholder body = a recoloured clone of Villain A's GLB (js/blackfeud.js).
+// Same run / sprint numbers and sprint cycle as Centurion; LS / B while sprinting = DOUBLE SPRINT (2x the sprint speed again).
+// Sprinting into a building runs straight up it (wallRun). Grabs stay on the ground; his 'drive' out of the hold is a run with
+// both hands round the enemy's neck instead of the flying tackle. Counter = Centurion's double kick at kickRate x speed.
+HERO_DEFS.blackFeud = { name: 'BLACK FEUD', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'speed', tackleSpeed: 90, mass: 1.0,
+  noFly: true, noBeam: true, doubleSprint: 2, wallRun: true, kickRate: 2, carryT: 1.6, flyHand: 'fist', thumbTuck: [0.5, 0.3, 0, 0], sprintArmSpread: 6, source: 'villainA' };
 export const PLAYABLE = ['tiger', 'centurion'];
 export const VILLAINS = ['villainA', 'villainB'];
 
@@ -406,6 +413,9 @@ export const PLAYER_GRAB = { launch: 0.9, speed: 1.3, accel: 22, armT: 0.07, set
 // villain sonic boom on boost: cooldown (s), audio reference distance (m: half volume at ~ref)
 export const VBOOM = { cd: 4, ref: 60 };
 export const SPRINT = { mult: 3.5, accel: 3.2, stopT: 0.22, boomR: 14 };
+// Black Feud's vertical wall-run: sprinting into a building face (moving into it at > minInto m/s) taller than minH runs straight up it at
+// the current sprint speed (>= minSpeed); he vaults onto the roof at the top. Jump (A) or pulling the stick away kicks off the wall.
+export const WALLRUN = { minInto: 8, minH: 2.5, minSpeed: 24, stick: 2, vault: 6, kickOff: 14, kickUp: 11, blend: 12 };
 // superhero 'boom' landing: stop dead, then a short recovery before control returns
 export const LANDING = { min: 0.3, max: 0.5, full: 70, softMax: 16 };
 // impact speed -> 'momentum' speed fed to the crater/dust scaling (heavier heroes hit harder)
@@ -648,11 +658,12 @@ export class Hero {
     if (this.def.style === 'fire') { this.glow = new THREE.PointLight(0xff6020, 0, 30, 1.5); this.rig.body.add(this.glow); this.glow.position.y = 0.4; }
   }
   forceFly() { // used by the AI to get airborne without button sequences
+    if (this.def.noFly) return; // Black Feud never flies
     if (this.state === 'fly') return;
     if (this.def.style === 'fire') { if (this.state === 'ground') { this.vel.y = 30; this.fireBurst(this.pos, 40, 12); } this.startFly(); }
     else { if (this.state === 'ground') this.takeOff(); else this.state = 'fly'; }
   }
-  setVisible(v) { this.rig.root.visible = v; this.visibleFlag = v; if (this.glow) this.glow.visible = v; if (this.jetGroup) this.jetGroup.visible = v; if (!v && this.jets) for (const j of [...this.jets, ...this.jetCores]) j.visible = false; }
+  setVisible(v) { this.rig.root.visible = v; this.visibleFlag = v; this.lightning?.setVisible(v); if (this.glow) this.glow.visible = v; if (this.jetGroup) this.jetGroup.visible = v; if (!v && this.jets) for (const j of [...this.jets, ...this.jetCores]) j.visible = false; }
   // LS while flying: sonic boom, then super speed until you stop flying, let go of the stick, slow down, or press LS again
   get mv() { // movement stats: the rival AI gets AI_SPEED x the player's numbers
     if (this.isPlayer !== false) return this.def;
@@ -668,7 +679,15 @@ export class Hero {
     if (fire) this.fireBurst(this.pos, 40, 10);
     this.boomKick = 0.6; Hero.onCrash?.(this.pos, 0.22); whooshSound(fire);
   }
-  endSprint() { this.superSprint = false; }
+  endSprint() { this.superSprint = false; this.doubleSprint = false; }
+  startDoubleSprint() { // Black Feud: second press while sprinting doubles the speed again (red crack + boom)
+    this.doubleSprint = true; this.sprintIdle = 0; this.doubleSprints = (this.doubleSprints || 0) + 1;
+    const f = V(Math.sin(this.yaw), 0, Math.cos(this.yaw));
+    this.vel.x += f.x * this.mv.run * 1.5; this.vel.z += f.z * this.mv.run * 1.5;
+    this.fx.shockwave(this.pos, 0xff2018, SPRINT.boomR * 1.3); this.fx.dustBurst(this.pos, 50, 20);
+    this.boomKick = 0.8; Hero.onCrash?.(this.pos, 0.3); whooshSound(false);
+  }
+  sprintMult() { return SPRINT.mult * (this.doubleSprint ? (this.def.doubleSprint || 2) : 1); }
   sprintTrail(dt, hs) { // dust trail (+ Tiger's burning footprints)
     if (hs < 12) return;
     this.sprintTrailT -= dt;
@@ -867,7 +886,7 @@ export class Hero {
       if (rd.getUp > 0 && has('getup')) { tgt.getup = 1; drive('getup', Math.min(1, rd.getUp) * acts.getup.getClip().duration); }
       else { const fl = Math.min(1, rd.flail) * 0.35; tgt.fall = fl; tgt.down = 1 - fl; } // mostly the limp pose: the joint layer does the flailing
     } else {
-      if (this.state === 'ground') {
+      if (this.state === 'ground' || this.wallRun) {
         const run = Math.min(1, hs / 6); tgt.idle = 1 - run; tgt.run = run;
         if (has('run')) acts.run.setEffectiveTimeScale(THREE.MathUtils.clamp(hs / (this.def.style === 'fire' ? 13 : 15), 0.7, 1.7));
         if (has('run_sprint')) { // run -> sprint form as speed rises from run to boost-sprint speed; both loops share one clock
@@ -894,7 +913,7 @@ export class Hero {
       else if (this.grabbedBy && has('fall')) { over = 'fall'; overW = 0.35; }
       else if (hold) { over = null; }
       else if (act && act.beam) { over = null; } // eye beam: locomotion/flight base + additive upper-body clip
-      else if (act && has(act.type)) {
+      else if (act && has(act.type) && !(this.def.noFly && act.type === 'tackle')) { // (Black Feud's grab lunge / neck carry is a run: no flying tackle clip)
         over = act.type; overW = 1;
         if (act.type === 'punch') drive('punch', (act.pending || act.telegraph > 0) ? 0.04 : (act.swingT !== undefined && this.isPlayer !== true ? act.swingT : act.t) * 1.6);       // fist lands ~0.16 s (game hit window); villains hold a wind-up during the 1.2 s telegraph
         else if (act.type === 'blast') drive('blast', act.t);           // hand up by ~0.12 s, blast fires at 0.14 s
@@ -1133,8 +1152,22 @@ export class Hero {
       L.grip.copy(grip); L.up.copy(up); L.fo.copy(fo);
       const sp = B('spine'); if (sp && c > 0) sp.quaternion.multiply(_cd.setFromAxisAngle(_cv.set(0, 1, 0), -0.35 * c * (1 - s) + 0.25 * s)); // twist into the punch
     }
+    // Black Feud's neck carry: both arms out in front, hands closing round the victim's neck
+    if (this.def.noFly) {
+      const carry = !!(act && act.type === 'tackle' && act.mode === 'drive' && this.grabbing);
+      this.carryW = THREE.MathUtils.clamp((this.carryW || 0) + (carry ? dt * 14 : -dt * 6), 0, 1);
+      const cw = this.carryW * this.carryW * (3 - 2 * this.carryW);
+      if (cw > 0) {
+        this.rig.root.updateMatrixWorld(true);
+        for (const [side, k] of [['L', -1], ['R', 1]]) {
+          this.aimBone(B('upper_arm.' + side), _c2.copy(F).multiplyScalar(0.95).addScaledVector(U, 0.22).addScaledVector(Rt, 0.16 * k), cw);
+          this.aimBone(B('forearm.' + side), _c2.copy(F).multiplyScalar(0.85).addScaledVector(U, 0.2).addScaledVector(Rt, -0.42 * k), cw);
+          this.aimBone(B('hand.' + side), _c2.copy(F).multiplyScalar(0.5).addScaledVector(Rt, -0.8 * k), cw * 0.8);
+        }
+      }
+    }
     // victim dangling by the throat
-    const g = this.grabbedBy, gm = g?.action?.mode, dangle = g && gm && gm !== 'drive';
+    const g = this.grabbedBy, gm = g?.action?.mode, dangle = g && gm && (gm !== 'drive' || !!g.def.noFly);
     this.dangleW = THREE.MathUtils.clamp((this.dangleW || 0) + (dangle ? dt * 7 : -dt * 6), 0, 1);
     const w = this.dangleW; if (w <= 0) return;
     this.rig.root.updateMatrixWorld(true);
@@ -1209,6 +1242,7 @@ export class Hero {
   // Remove this instance from the scene and dispose unique materials / textures / effects.
   // Shared geometry and textures (the Villain A source C still uses) must be listed in keepGeometry / keepTextures.
   disposeInstance({ keepGeometry = new Set(), keepTextures = new Set(), keepMaterials = new Set() } = {}) {
+    if (this.lightning) { this.lightning.dispose(); this.lightning = null; }
     this.silence?.(); this.setVisible(false); this.parked = true; this.disposed = true;
     this.action = null; this.anim?.mixer?.stopAllAction?.();
     const root = this.rig?.root;
@@ -1256,7 +1290,8 @@ export class Hero {
   update(dt, inp, cam, city) {
     if (!this._prevPos) this._prevPos = this.pos.clone();
     else this._prevPos.copy(this.pos);
-    const d = this.mv, fire = d.style === 'fire'; this.t += dt;
+    const d = this.mv, fire = d.style === 'fire', bf = !!d.noFly; this.t += dt;
+    if (bf && this.state === 'fly') { this.state = 'air'; this.fromJump = false; } // Black Feud: anything that would put him in flight (counter, recover, respawn) just leaves him airborne
     const stun = this.knockT > 0; if (stun) { this.knockT -= dt; inp = NO_INP; }
     else if ((this.grabbing && !this.action?.ram) || this.action?.type === 'counter') inp = NO_INP; // counter: scripted; choke hold / drive: the stick and B pick grab options instead (combat.chokeStep)
     const fwd = cam.flatForward, right = cam.right;
@@ -1264,14 +1299,24 @@ export class Hero {
     const prevYaw = this.yaw;
 
     if (this.landT > 0 && this.state !== 'ground') this.landT = 0; // took off again (forced flight, knockback): recovery over
-    if (this.state === 'ground' && this.landT > 0) { // boom landing: planted, no steps or slide until the recovery ends
+    if (this.wallRun && (stun || this.ragdoll || this.grabbedBy || this.legGrabbedBy || this.slammedBy || this.ko || this.action || !this.superSprint)) this.endWallRun(false);
+    if (this.wallRun) { // Black Feud running straight up a building face
+      const w = this.wallRun, into = -(wish.x * w.nx + wish.z * w.nz);
+      if (inp.jumpPressed || (into < -0.5 && wish.lengthSq() > 0.25)) this.endWallRun(true); // A / pull away: kick off the wall
+      else {
+        w.t += dt; w.speed += (d.run * this.sprintMult() - w.speed) * Math.min(1, dt * SPRINT.accel);
+        this.vel.set(-w.nx * WALLRUN.stick, Math.max(WALLRUN.minSpeed, w.speed), -w.nz * WALLRUN.stick);
+        this.state = 'air'; this.fromJump = false; this.charge = 0;
+        this.yaw = Math.atan2(-w.nx, -w.nz); w.climbed = this.pos.y - w.y0;
+      }
+    } else if (this.state === 'ground' && this.landT > 0) { // boom landing: planted, no steps or slide until the recovery ends
       this.landT -= dt; this.vel.set(0, 0, 0); this.charge = 0;
     } else if (this.state === 'ground') {
       if (this.superSprint) { // stops on releasing the stick, jumping or attacking
         if (wish.lengthSq() < 0.04) this.sprintIdle += dt; else this.sprintIdle = 0;
         if (this.sprintIdle > SPRINT.stopT || this.action || inp.jumpPressed || this.charge > 0) this.endSprint();
       }
-      const tgt = wish.clone().multiplyScalar(this.superSprint ? d.run * SPRINT.mult : inp.boost > 0.3 ? d.sprint : d.run);
+      const tgt = wish.clone().multiplyScalar(this.superSprint ? d.run * this.sprintMult() : inp.boost > 0.3 ? d.sprint : d.run);
       if (this.charge > 0) tgt.multiplyScalar(0.15);
       const k = Math.min(1, dt * (this.superSprint ? SPRINT.accel : 10));
       this.vel.x += (tgt.x - this.vel.x) * k; this.vel.z += (tgt.z - this.vel.z) * k;
@@ -1288,7 +1333,8 @@ export class Hero {
         this.vel.y -= GRAV * dt;
         this.vel.x += wish.x * dt * 12; this.vel.z += wish.z * dt * 12; // slight air control
         if (inp.jump && this.fromJump) this.heldJump += dt; else this.fromJump = false;
-        if (!fire && this.fromJump && this.heldJump > 0.18) this.takeOff();
+        if (bf) { /* no flight: jump is just a jump */ }
+        else if (!fire && this.fromJump && this.heldJump > 0.18) this.takeOff();
         else if (inp.jumpPressed || (fire && inp.jump && !this.fromJump && this.vel.y < 5)) this.startFly();
       } else if (stun) this.vel.multiplyScalar(Math.exp(-dt * 1.2));
       else this.flyUpdate(dt, inp, cam);
@@ -1296,9 +1342,12 @@ export class Hero {
     }
     if (inp.superPressed && !stun) {
       if (this.superSpeed) this.endSuper(); else if (this.state === 'fly') this.sonicBoom(cam);
-      else if (this.state === 'ground' && !(this.landT > 0)) { if (this.superSprint) this.endSprint(); else if (!this.action) this.startSprint(); }
+      else if (this.state === 'ground' && !(this.landT > 0)) {
+        if (this.superSprint && d.doubleSprint && !this.doubleSprint) this.startDoubleSprint(); // Black Feud: sprint -> double sprint -> stop
+        else if (this.superSprint) this.endSprint(); else if (!this.action) this.startSprint();
+      }
     }
-    if (this.superSprint && this.state !== 'ground') this.endSprint();
+    if (this.superSprint && this.state !== 'ground' && !bf) this.endSprint(); // (Black Feud keeps his sprint up a wall / over a vault; a hard landing ends it)
     if (this.superSpeed) {
       this.superT += dt;
       if (this.state !== 'fly' || this.grabbedBy || (this.superT > 0.8 && this.vel.length() < d.flyBoost * 0.5)) this.endSuper();
@@ -1307,10 +1356,20 @@ export class Hero {
     // combat movement overrides: tackle dash / carrying a grabbed enemy, punch lunge
     const act = this.action;
     const holding = act && act.type === 'tackle' && act.mode && act.mode !== 'drive';
-    if (holding && !stun) { // choke hold: hover in place (a little lift so the victim dangles clear of the ground)
+    if (holding && !stun && bf) { // Black Feud: the hold is on his feet (no hover)
+      const k = Math.exp(-dt * 7); this.vel.x *= k; this.vel.z *= k;
+    } else if (holding && !stun) { // choke hold: hover in place (a little lift so the victim dangles clear of the ground)
       if (this.state !== 'fly') this.state = 'fly';
       this.vel.multiplyScalar(Math.exp(-dt * 7));
       const fl = city.heightAt(this.pos.x, this.pos.z, 0.5); if (this.pos.y < fl + 1.0) this.vel.y = Math.max(this.vel.y, (fl + 1.0 - this.pos.y) * 4);
+    } else if (bf && act && act.type === 'tackle' && !act.ram && !act.pending && !(act.telegraph > 0) && !stun) {
+      // Black Feud: the grab lunge and the neck-carry drive are runs along the ground (no flight)
+      const pg = this.isPlayer === true && !this.grabbing, spd = this.grabbing ? act.carrySpeed : d.tackleSpeed * (pg ? PLAYER_GRAB.speed : 1);
+      const src = this.grabbing ? act.carryDir : this.aim; _v.set(src.x, 0, src.z); if (_v.lengthSq() < 1e-6) _v.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)); _v.normalize().multiplyScalar(spd);
+      const k = Math.min(1, dt * (this.grabbing ? 12 : pg ? PLAYER_GRAB.accel : 9));
+      if (act.bfSpd === undefined) act.bfSpd = Math.hypot(this.vel.x, this.vel.z);
+      act.bfSpd += (spd - act.bfSpd) * k; _v.setLength(act.bfSpd); this.vel.x = _v.x; this.vel.z = _v.z; // (overrides the stick run so he really reaches dash / carry speed)
+      if (this.grabbing) this.yaw = Math.atan2(_v.x, _v.z);
     } else if (act && act.type === 'tackle' && !act.ram && !act.pending && !(act.telegraph > 0) && !stun) { // (a flying ram: you keep flying it yourself) // (wind-up: hold still)
       if (this.state !== 'fly') { this.state = 'fly'; if (this.vel.y < 4) this.vel.y = 4; }
       const pg = this.isPlayer === true && !this.grabbing, spd = this.grabbing ? act.carrySpeed : d.tackleSpeed * (pg ? PLAYER_GRAB.speed : 1);
@@ -1335,7 +1394,9 @@ export class Hero {
       const cdx = this.pos.x - px, cdz = this.pos.z - pz, cd = Math.hypot(cdx, cdz);
       if (cd > 1e-4) { // slammed into a building face at speed: dust plume, debris, crater
         const nx = cdx / cd, nz = cdz / cd, into = -(pvx * nx + pvz * nz);
-        if (into > 60 && this.t - (this.lastCrashT ?? -9) > 0.35) {
+        if (bf && !this._wallHit) this._wallHit = { nx, nz, into, hs: Math.hypot(pvx, pvz) };
+        const wallRunHit = bf && (this.wallRun || (d.wallRun && this.superSprint && this.state === 'ground' && into > WALLRUN.minInto)); // a wall-run, not a crash
+        if (into > 60 && !wallRunHit && this.t - (this.lastCrashT ?? -9) > 0.35) {
           this.lastCrashT = this.t; const r = 0.35 * (fire ? 1.3 : 1);
           const hp = V(this.pos.x - nx * r, this.pos.y + 1.0, this.pos.z - nz * r), n = V(nx, 0, nz);
           const pw = this.fx.crash(hp, n, momentumSpeed(into, d.mass), 'wall'); this.fx.impact(hp, n, Math.min(2, into / 100), false); Hero.onCrash?.(hp, this.fx.crashShake(pw));
@@ -1349,12 +1410,14 @@ export class Hero {
         }
       }
     }
+    if (bf) this.wallRunStep(city);
     if (this.state === 'ground' && this.pos.y > floor + 0.4) { this.state = 'air'; this.fromJump = false; }
     if (this.state === 'ground') this.pos.y = floor;
 
     // facing
-    const hs = Math.hypot(this.vel.x, this.vel.z);
-    if (holding && act.mode === 'spin') this.yaw += act.spinRate * dt;
+    const hs = this.wallRun ? Math.abs(this.vel.y) : Math.hypot(this.vel.x, this.vel.z);
+    if (this.wallRun) { /* facing set by the wall-run */ }
+    else if (holding && act.mode === 'spin') this.yaw += act.spinRate * dt;
     else if (holding) this.yaw = lerpAng(this.yaw, cam.yawFacing, Math.min(1, dt * 6)); // aim the hold (and the throw / punch) with the camera
     else if (act && act.type !== 'tackle' && Math.hypot(this.aim.x, this.aim.z) > 0.1) this.yaw = lerpAng(this.yaw, Math.atan2(this.aim.x, this.aim.z), Math.min(1, dt * 18));
     else if (this.state === 'fly') { if (this.vel.length() > 3) this.yaw = lerpAng(this.yaw, Math.atan2(this.vel.x, this.vel.z), Math.min(1, dt * d.turn)); else this.yaw = lerpAng(this.yaw, cam.yawFacing, dt * 3); }
@@ -1368,6 +1431,34 @@ export class Hero {
     const bankT = this.state === 'fly' && !this.ragdoll ? THREE.MathUtils.clamp(-yr * BANK.gain * (1 + 1.5 * bFast), -bMax, bMax) * bMove : 0;
     this.bank += (bankT - this.bank) * Math.min(1, dt * BANK.rate);
     this.animate(dt, hs);
+  }
+  // Black Feud wall-run: start on a fast head-on hit with a tall face, vault over the top edge.
+  wallRunStep(city) {
+    const h = this._wallHit; this._wallHit = null;
+    if (!this.wallRun) {
+      if (!h || !this.def.wallRun || !this.superSprint || this.state !== 'ground' || this.action || this.ko || h.into < WALLRUN.minInto) return;
+      if (this.isPlayer === false && !this.climbOk) return; // the AI only climbs when its target is up there (combat.allyInput sets climbOk)
+      const top = city.heightAt(this.pos.x - h.nx * 0.9, this.pos.z - h.nz * 0.9);
+      if (top < this.pos.y + WALLRUN.minH) return;
+      this.wallRun = { nx: h.nx, nz: h.nz, top, y0: this.pos.y, t: 0, speed: Math.max(WALLRUN.minSpeed, h.hs), climbed: 0 };
+      this.wallRuns = (this.wallRuns || 0) + 1; this.state = 'air'; this.fromJump = false; this.landT = 0;
+      this.vel.set(-h.nx * WALLRUN.stick, this.wallRun.speed, -h.nz * WALLRUN.stick);
+      this.fx.dustBurst(this.pos, 24, 8); this.fx.shockwave(this.pos.clone().setY(this.pos.y + 0.2), 0xff2018, 6);
+      return;
+    }
+    const w = this.wallRun; w.top = city.heightAt(this.pos.x - w.nx * 0.9, this.pos.z - w.nz * 0.9);
+    if (w.top <= this.pos.y + 0.25) { // over the top edge: vault onto the roof and keep running
+      this.pos.y = Math.max(this.pos.y, w.top + 0.05); this.pos.x -= w.nx * 0.6; this.pos.z -= w.nz * 0.6;
+      const s = Math.max(18, w.speed * 0.6); this.vel.set(-w.nx * s, WALLRUN.vault, -w.nz * s);
+      this.wallRun = null; this.lastWallRun = { climbed: +(this.pos.y - w.y0).toFixed(1), t: +w.t.toFixed(2), vault: true }; this.wallVaults = (this.wallVaults || 0) + 1;
+    }
+  }
+  endWallRun(kick) {
+    const w = this.wallRun; if (!w) return; this.wallRun = null;
+    this.lastWallRun = { climbed: +(this.pos.y - w.y0).toFixed(1), t: +w.t.toFixed(2), vault: false, kick };
+    if (kick) { this.vel.set(w.nx * WALLRUN.kickOff, WALLRUN.kickUp, w.nz * WALLRUN.kickOff); this.yaw = Math.atan2(w.nx, w.nz); }
+    else this.vel.y = Math.min(this.vel.y, 4);
+    this.state = 'air';
   }
   leap() {
     const c = this.charge; this.charge = 0;
@@ -1393,7 +1484,7 @@ export class Hero {
       this.vel.set(0, 0, 0); this.endSprint();
       const f = THREE.MathUtils.clamp(sp / LANDING.full, 0, 1);
       this.landDur = this.landT = LANDING.min + (LANDING.max - LANDING.min) * f;
-    } else { this.vel.y = 0; const c = Math.min(1, (this.superSprint ? this.mv.run * SPRINT.mult : this.mv.sprint) / Math.max(hs, 1e-3)); this.vel.x *= c; this.vel.z *= c; }
+    } else { this.vel.y = 0; const c = Math.min(1, (this.superSprint ? this.mv.run * this.sprintMult() : this.mv.sprint) / Math.max(hs, 1e-3)); this.vel.x *= c; this.vel.z *= c; }
     this.lastLanding = { impact, hs, mom, boom, dur: boom ? this.landDur : 0, t: this.t };
     const g = this.pos.clone();
     if (mom > 14) this.fx.shockwave(g, this.def.style === 'fire' ? 0xff7020 : 0xe8e2d0, Math.min(46, 4 + mom * 0.32)); // impact ring
@@ -1460,9 +1551,9 @@ export class Hero {
       const runLean = this.useSkin ? 0 : run * 0.2; // the run clip already leans into the sprint
       const chargeLean = this.charge * 0.5;
       const act = this.action;
-      const hold = act && act.type === 'tackle' && act.mode && act.mode !== 'drive', grabbed = !!this.grabbedBy && this.grabbedBy.action?.mode && this.grabbedBy.action.mode !== 'drive';
+      const hold = act && act.type === 'tackle' && act.mode && act.mode !== 'drive', grabbed = !!this.grabbedBy && this.grabbedBy.action?.mode && (this.grabbedBy.action.mode !== 'drive' || !!this.grabbedBy.def.noFly);
       this.upright += (((act && (act.type !== 'tackle' || hold)) || grabbed || this.flip ? 1 : 0) - this.upright) * Math.min(1, dt * 10);
-      const tackleLean = act && act.type === 'tackle' && !hold ? (this.state === 'fly' ? 0.25 : 0.6) : 0;
+      const tackleLean = act && act.type === 'tackle' && !hold ? (this.state === 'fly' ? 0.25 : this.def.noFly ? 0.12 : 0.6) : 0;
       r.body.rotation.x = fb * (fire ? Math.max(0.05, flyPitch - climb * 0.35) : flyPitch - climb * 0.7) * (1 - 0.75 * this.upright) + chargeLean + runLean + tackleLean;
       r.body.rotation.z = this.bank * (1 - this.upright);
       if (this.dangleW > 0) r.body.rotation.x = r.body.rotation.x * (1 - this.dangleW) - 0.12 * this.dangleW; // dangling: slight lean back from the throat
@@ -1476,9 +1567,14 @@ export class Hero {
       this.lungeW = (this.lungeW || 0) + (lng - (this.lungeW || 0)) * Math.min(1, dt * (lng ? 14 : 7));
       if (this.lungeW > 0.001) { const lp = THREE.MathUtils.clamp(Math.acos(THREE.MathUtils.clamp(this.aim.y, -1, 1)), 0.3, this.state === 'ground' ? 1.2 : 1.5);
         r.body.rotation.x += (lp - r.body.rotation.x) * this.lungeW; r.body.rotation.z *= 1 - this.lungeW; }
+      if (this.def.wallRun) { // Black Feud wall-run: body laid back 90 deg so his feet are on the wall and his head points up it
+        this.wallW = (this.wallW || 0) + ((this.wallRun ? 1 : 0) - (this.wallW || 0)) * Math.min(1, dt * WALLRUN.blend); if (this.wallW < 1e-3) this.wallW = 0;
+        if (this.wallW > 0) { r.body.rotation.x = r.body.rotation.x * (1 - this.wallW) - Math.PI / 2 * this.wallW; r.body.rotation.z *= 1 - this.wallW; }
+      }
       const bz = r.body.rotation.z, bx = r.body.rotation.x; // bank: roll about the travel axis AFTER the pitch (Rz * Rx), so a near-horizontal Centurion rolls instead of swivelling
       if (Math.abs(bz) > 1e-4 && !this.flip) r.body.quaternion.setFromAxisAngle(_ax.set(0, 0, 1), bz).multiply(_q2.setFromAxisAngle(_ax.set(1, 0, 0), bx));
       r.body.position.y = this.hipH;
+      if (this.wallW > 0 || r.body.position.z) { r.body.position.z = (0.35 - this.hipH) * (this.wallW || 0); r.body.position.y = this.hipH + (0.6 - this.hipH) * (this.wallW || 0); }
       if (this.flip) { // recovery backflip: unwind the tumble, full backwards rotation, end upright
         const f = this.flip; f.t += dt; const u = Math.min(1, f.t / f.dur), e = u * u * (3 - 2 * u);
         _q1.copy(f.q0).slerp(_qI, Math.min(1, f.t / 0.16));
@@ -1491,6 +1587,7 @@ export class Hero {
         if (u >= 1 || this.ragdoll) this.ragBlend = null;
       }
       if (this.useSkin) this.animateSkin(dt, hs, fb); else this.animateArms(dt, run, fb, r.body.rotation.x);
+      if (this.def.noFly) this.lightningFx(dt);
       if (fire) this.fireFx(dt, fly); else this.windAudio(fly);
       this.animateMohawk();
       return;
@@ -1520,6 +1617,19 @@ export class Hero {
     r.cape.update(Math.min(dt, 1 / 30), g, wind, Math.min(60, 4 + sp * 0.5));
     r.head.rotation.x = -fb * 1.1;
     if (fire) this.fireFx(dt, fly); else this.windAudio(fly);
+  }
+  // Black Feud: red lightning off his body while sprinting (more on double sprint, some during the neck carry)
+  lightningFx(dt) {
+    if (!this.lightning) { this.lightning = new LightningTrail(this.scene); this.lightning.setVisible(this.visibleFlag !== false); }
+    if (this.anim && this.lightning.boundTo !== this.anim) { this.lightning.bindBones(this.anim.B); this.lightning.boundTo = this.anim; }
+    const sp = this.wallRun ? Math.abs(this.vel.y) : Math.hypot(this.vel.x, this.vel.z), act = this.action;
+    let lv = 0;
+    if (!this.ragdoll && !this.ko && !this.grabbedBy) {
+      if (this.superSprint && sp > 10) lv = this.doubleSprint ? 2 : 1;
+      else if (act?.type === 'tackle' && (act.mode === 'drive' || !act.mode) && sp > 30) lv = 1.4;
+    }
+    if (Hero.lightningForce !== undefined) lv = Hero.lightningForce;
+    this.lightning.update(dt, lv, this, Hero.viewer);
   }
   animateArms(dt, run, fb, bodyPitch) {
     const sh = this.shoulders; if (!sh) return;

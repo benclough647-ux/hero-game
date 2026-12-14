@@ -9,6 +9,7 @@ import { World } from './world.js';
 import { Traffic } from './traffic.js';
 import { Hero, preloadHeroModels } from './heroes.js';
 import { cloneSkinnedGltf, applyVillainCLook, collectAssets, thrugSharedAssets, thrugKitStats } from './villainc.js';
+import { applyBlackFeudLook } from './blackfeud.js';
 import { unlockAudio, setWorldRate, setWorldSfx, slowmoSound } from './audio.js';
 for (const ev of ['pointerdown', 'keydown', 'touchstart']) addEventListener(ev, unlockAudio, { passive: true });
 import { Effects } from './effects.js';
@@ -301,6 +302,7 @@ preloadHeroModels((p, url) => {
     else { fallback = true; console.warn('Using primitive fallback for', h.key); }
   }
   preparePlayableThrug();
+  prepareBlackFeud();
   markReady(fallback);
 }).catch(err => {
   console.warn('Hero model preload failed, using primitives', err);
@@ -319,7 +321,7 @@ function switchHero(toKey) {
   const a = heroes[idx];
   let b = null;
   if (toKey) b = playableRoster().find(h => h.key === toKey);
-  else if (a?.key === 'villainC') b = heroes[0];
+  else if (a?.key === 'villainC' || a?.key === 'blackFeud') b = heroes[0];
   else b = heroes[idx ^ 1];
   if (!b || b === a) return;
   if (a.grabbing) combat.releaseGrab(a); if (a.legGrabbing) combat.releaseLeg(a);
@@ -412,6 +414,25 @@ function adoptThrugModel(C) {
   C.rig.root.traverse(o => { if (/cape/i.test(o.name || '')) o.visible = false; });
 }
 
+// Black Feud: playable speedster (character + ally from boot). Placeholder body = a SkeletonUtils clone of Villain A's loaded GLB
+// (shared geometry / textures / clips; only his recoloured materials are his own, js/blackfeud.js). Never an enemy, never in `villains`.
+let blackFeud = null;
+function prepareBlackFeud() {
+  if (blackFeud && !blackFeud.disposed) return blackFeud;
+  if (!modelCache?.villainA?.skinned) return null; // no GLB (primitive fallback): he stays out of the roster
+  const F = new Hero('blackFeud', scene, fx);
+  const cloned = cloneSkinnedGltf(modelCache.villainA.skinned);
+  applyBlackFeudLook(cloned.scene);
+  if (!F.adoptModels({ skinned: cloned })) return null;
+  F.setQuality?.(quality.preset);
+  if (gpuProfile.safe) eachTexture(F.rig.root, t => capTexture(t, gpuProfile.texCap));
+  noShadows(F.rig.root);
+  F.isPlayer = false; F.playable = true; F.parked = true; F.ko = false; F.setVisible(false);
+  F.pos.copy(heroes[0].pos);
+  heroes.push(F);
+  blackFeud = F;
+  return F;
+}
 function thrugInUse() { return heroes[idx] === villainC || ally === villainC; }
 // Thrug is selectable as a character and as an ally from boot, not only after the first defeat.
 // He stays parked (and out of the enemy list) until the player picks him or the A+B wave ends.
@@ -938,7 +959,7 @@ window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, ge
   get modelCache() { return modelCache; }, disposeSwat: disposeSwatSquad,
   spawnSwatSquad: (n = SWAT_SQUAD) => spawnSwatSquad(heroes[idx], n, true), startSwatWave: () => startSwatWave(heroes[idx]), get swat() { return swatSquad; }, get swatQueued() { return swatQueue.length; },
   openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect, get enemyCount() { return enemyCount; }, setEnemyCount, MAX_ENEMIES, thrugKitStats, keepAssets,
-  gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; },
+  gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; }, get blackFeud() { return blackFeud; }, prepareBlackFeud,
   spawnTestEnemy() {
     if (!modelCache?.villainA?.skinned) return null;
     const e = new Hero('villainA', scene, fx);

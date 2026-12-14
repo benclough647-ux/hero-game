@@ -402,8 +402,11 @@ export class Combat {
     const kind = type === 'grab' ? 'grab' : type;
     const move = type === 'grab' ? 'tackle' : type;
     if (!this.canAct(h) || (h.cd[move] ?? 0) > 0) return false;
+    if (move === 'blast' && h.def.noBeam) return false; // Black Feud has no RT special yet
     if (move === 'blast' && (h.def.villain || (this.player && h !== this.player && !this.isBeamAlly(h)))) return false; // beams: player, or Tiger / Centurion as ally (never villains / Thrug)
-    h.aim.copy(aim).normalize(); h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
+    h.aim.copy(aim).normalize();
+    if (move === 'tackle' && h.def.noFly) { h.aim.y = 0; if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); } // Black Feud: the grab lunge runs along the ground
+    h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
     h.cd[move] = MOVES[move].cd;
     if (move === 'blast' && (h.def.style === 'clean' || h.def.style === 'fire')) { Object.assign(h.action, { beam: true, dur: 99, onT: 0, hitT: 0, dmgAcc: 0 }); h.cd.blast = 0; }
     const villainAtk = h !== this.player && !!h.def.villain && !h.playable && (kind === 'punch' || kind === 'grab' || kind === 'tackle');
@@ -688,6 +691,7 @@ export class Combat {
     const act = a.action; if (!act) return;
     if (act.type === 'finisher') { this.finisherStep(dt, a); return; }
     if (act.type === 'tornado') { this.tornadoStep(dt, a, b); return; }
+    if (act.type === 'counter' && act.rate) act.t += dt * (act.rate - 1); // (sped-up counter: combat.update already added dt)
     if (act.type === 'counter') { if (act.style === 'curl') this.legCounterStep(dt, a, act); else if (act.style === 'spinout') this.spinoutStep(dt, a, act); else this.counterStep(dt, a, b, act); return; }
     if (act.type === 'leggrab') { if (act.t >= act.dur) { a.action = null; a.legGrabbing = null; } return; }
     const m = MOVES[act.type] || MOVES.punch;
@@ -749,7 +753,7 @@ export class Combat {
           this.smash(a, victim, n, w ? w.point.setY(victim.pos.y + 1) : this.chest(victim, V()), act.carrySpeed);
           return;
         }
-        if (act.grabT > 1.2) { // no building in the way: hurl them forward
+        if (act.grabT > (a.def.carryT || 1.2)) { // no building in the way: hurl them forward
           const v = a.grabbing; this.releaseGrab(a);
           this.damage(v, 3 + 0.06 * act.carrySpeed, a, 'throw', { speed: act.carrySpeed });
           v.vel.copy(act.carryDir).multiplyScalar(act.carrySpeed * 0.9); v.vel.y += 6; this.startRagdoll(v, 10);
@@ -879,6 +883,7 @@ export class Combat {
     if (act.mode === 'slam') return; // placed by faceSlamStep
     if (act.mode && act.mode !== 'drive') { this.holdStep(att, victim); return; }
     const dir = act.carryDir;
+    if (att.def.noFly && act.mode === 'drive') { this.neckCarryStep(att, victim, act); return; }
     const target = this.chest(att, t1).addScaledVector(dir, 1.7).setY(att.pos.y + 0.1);
     for (let s = 0.4; s <= 1.7; s += 0.3) { // march from the attacker: stop the victim at the first building face
       const q = t3.copy(att.pos).addScaledVector(dir, s); q.y = att.pos.y + 0.9;
@@ -886,6 +891,23 @@ export class Combat {
     }
     victim.pos.copy(target); victim.vel.copy(att.vel); victim.yaw = att.yaw + Math.PI; victim.state = 'air';
     // victim's front edge meets a building -> smash
+    const w = this.wallHit(victim.pos.clone().setY(victim.pos.y + 0.8), 0.7);
+    if (w && w.normal.dot(dir) < -0.2) {
+      const into = -att.vel.dot(w.normal);
+      victim.pos.addScaledVector(w.normal, 0.05);
+      this.smash(att, victim, w.normal, w.point.setY(victim.pos.y + 1.2), Math.max(into, act.carrySpeed * 0.75));
+    }
+  }
+  // Black Feud's neck carry: the victim is held out in front by both hands round the neck while he runs; a building face in
+  // the way is the usual wall smash.
+  neckCarryStep(att, victim, act) {
+    const dir = act.carryDir, a = this.handPos(att, t1), b = this.fistL(att, t2), mid = a.add(b).multiplyScalar(0.5);
+    let neck = null; const nb = victim.anim?.B?.('neck');
+    if (nb) { victim.rig.root.updateMatrixWorld(true); neck = nb.getWorldPosition(t3).sub(victim.pos); if (neck.y < 0.5 || neck.length() > 3) neck = null; }
+    if (!neck) neck = t3.set(0, 1.5 * victim.def.height / 1.83, 0);
+    const target = t4.copy(mid).sub(neck).addScaledVector(dir, 0.1);
+    const fl = this.city.heightAt(target.x, target.z, 0.3); if (target.y < fl) target.y = fl;
+    victim.pos.copy(target); victim.vel.copy(att.vel); victim.yaw = att.yaw + Math.PI; victim.state = 'air'; victim.knockT = 0;
     const w = this.wallHit(victim.pos.clone().setY(victim.pos.y + 0.8), 0.7);
     if (w && w.normal.dot(dir) < -0.2) {
       const into = -att.vel.dot(w.normal);
@@ -925,7 +947,9 @@ export class Combat {
       else if (pick === 'drive') {
         // rocket forward carrying the victim: the existing carry / building-smash system takes over
         const dir = isP ? this.camFwd.clone() : this.aiDriveDir(a);
-        if (dir.y < -0.3) dir.y = -0.3; dir.normalize();
+        if (dir.y < -0.3) dir.y = -0.3;
+        if (a.def.noFly) { dir.y = 0; if (dir.lengthSq() < 1e-6) dir.copy(F); } // Black Feud: run them along the ground by the neck
+        dir.normalize();
         act.mode = 'drive'; act.carryDir = dir; a.aim.copy(dir); act.carrySpeed = a.mv.tackleSpeed * 1.25; act.grabT = 0;
         if (a.isPlayer) { a.impactBoom?.(dir); this.stats.hits.push({ t: this.t, kind: 'driveBoom', amount: 0, attacker: a.key }); } // your tackle out of the grab: sonic / flame boom (Ben t100u; villains' drives stay as they were)
         a.vel.copy(dir).multiplyScalar(act.carrySpeed * 0.6);
@@ -1248,6 +1272,7 @@ export class Combat {
     v.yaw = Math.atan2(-F.x, -F.z); v.aim.copy(F).negate(); // face the grabber
     v.state = 'fly'; v.vel.copy(att.vel);
     v.action = { type: 'counter', style, clip: style === 'kick' ? 'counter_kick' : 'counter_slam', t: 0, dur: C.dur, done: false, target: att };
+    if (style === 'kick' && v.def.kickRate) v.action.rate = v.def.kickRate; // Black Feud: the same double kick, played kickRate x faster
     v.invulnT = COUNTER.invuln;
     att.slammedBy = v; att.vel.set(0, 0, 0); att.state = 'air'; // the grabber is pinned (wrists caught / knees coming up) until the counter lands
     this.fx.flash(this.chest(v, V()), v.def.style === 'fire' ? 0xff7020 : 0xfff0c0, 40, 0.2); this.burst(this.chest(v, V()), v, 30, 8);
@@ -1274,7 +1299,7 @@ export class Combat {
         if (a === this.player) a.fovKick = (a.fovKick || 0) + 12;
         whooshSound(false);
       }
-      if (act.done && !act.flipped && act.t >= C.flipAt) { act.flipped = true; a.flip = { t: 0, dur: C.flipDur, q0: new THREE.Quaternion() }; }
+      if (act.done && !act.flipped && act.t >= C.flipAt) { act.flipped = true; a.flip = { t: 0, dur: C.flipDur / (act.rate || 1), q0: new THREE.Quaternion() }; }
     } else if (act.style === 'headbutt') {
       // hold the grabber by the wrists in front, then drive a headbutt
       if (tgt.slammedBy === a && act.t < C.hitAt) {
@@ -2026,7 +2051,7 @@ export class Combat {
     if (fd > 1e-3) flat.divideScalar(fd); else flat.set(Math.sin(ally.yaw), 0, Math.cos(ally.yaw));
     c.flatForward.copy(flat); c.right.set(-flat.z, 0, flat.x); c.yawFacing = Math.atan2(flat.x, flat.z);
 
-    const canFly = typeof ally.forceFly === 'function';
+    const canFly = typeof ally.forceFly === 'function' && !ally.def.noFly; // Black Feud charges on foot
     const grabberAir = grabber.state !== 'ground' || grabber.pos.y > 3 || player.pos.y > 3;
     if (canFly && (grabberAir || fd > 14 || ally.state === 'fly')) {
       if (ally.state === 'ground' && !ally.action) ally.forceFly();
@@ -2097,6 +2122,7 @@ export class Combat {
     // run the villain AI against the chosen foe (no 1.2 s telegraph: ally.playable or !villain)
     const was = this.player;
     // temporarily treat the foe as the "player" the thinker chases
+    ally.climbOk = !!(ally.def.wallRun && foe.pos.y > ally.pos.y + 4 && foe.state !== 'fly'); // Black Feud ally: run up a building only when the foe is up there
     const inp = this.aiInput(dt, ally, foe);
     this.player = was;
     // spring back toward the player if we drifted too far
