@@ -790,7 +790,7 @@ function canToggleSlowmo(P, dt) { // not while held / thrown, nor for 0.6 s afte
 }
 function stepSlowmo(dt) { // ease the world clock in log space so 1 -> 0.1 feels even
   if (slow.byDodge) { slow.dodgeT -= dt; if (slow.dodgeT <= 0) { slow.byDodge = false; if (slow.on) { slow.on = false; slow.toggles++; slowmoSound(false); } } }
-  const target = slow.on || slow.force ? SLOWMO.rate : 1, k = 1 - Math.exp(-dt * SLOWMO.ease);
+  const target = slow.on || slow.force ? SLOWMO.rate : 1, k = 1 - Math.exp(-dt * SLOWMO.ease * (slow.force && target < slow.rate ? 2.5 : 1)); // (ally toss: snappier drop into slow motion)
   slow.rate = Math.exp(Math.log(slow.rate) + (Math.log(target) - Math.log(slow.rate)) * k);
   if (Math.abs(slow.rate - target) < 0.002) slow.rate = target;
   setWorldRate(slow.rate); hud.slowmo((1 - slow.rate) / (1 - SLOWMO.rate));
