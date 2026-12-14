@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { guardCanvas, guarded } from './texguard.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { sonicBoomSound, jetSound, fireBoomSound, whooshSound, windSound } from './audio.js';
 import { Particles } from './effects.js';
@@ -237,6 +238,11 @@ const lerpAng = (a, b, t) => { let d = ((b - a + Math.PI) % (Math.PI * 2) + Math
 // ---------- game-ready GLB models ----------
 // Rigged + animated heroes (skeleton, skinned body/cape LOD0+LOD1, mohawk on the head bone, 12 clips).
 const SKINNED_FILES = { tiger: './assets/tiger_skinned.glb', centurion: './assets/cent_skinned.glb', villainA: './assets/villain_a_skinned.glb', villainB: './assets/villain_b_skinned.glb', swat: './assets/swat_skinned.glb' };
+// Same models with the textures re-encoded as KTX2 / Basis (GPU-compressed: ~1/4 - 1/8 of the texture memory). Built from the files above by
+// tools/ktx2/convert_all.sh (the originals are untouched). If one fails to load (no transcoder / unsupported browser) the original is used;
+// add ?nokx to the URL to skip them entirely.
+const KTX2_DIR = './assets/ktx2/';
+const ktx2Url = url => KTX2_DIR + url.split('/').pop();
 // Older unrigged LOD models: only loaded if the rigged file fails (or with ?legacy in the URL).
 const MODEL_FILES = {
   tiger: [0, 1, 2].map(i => `./assets/tiger_game_lod${i}_meshopt.glb`),
@@ -335,7 +341,7 @@ function attachPointsFromModel(source, parent) {
   };
 }
 
-export async function preloadHeroModels(onProgress) {
+export async function preloadHeroModels(onProgress, renderer) {
   try {
     if (MeshoptDecoder.ready) await MeshoptDecoder.ready;
   } catch (e) { console.warn('MeshoptDecoder.ready failed', e); }
@@ -343,13 +349,19 @@ export async function preloadHeroModels(onProgress) {
   manager.onProgress = (url, loaded, total) => { onProgress?.(loaded / Math.max(1, total), url); };
   const loader = new GLTFLoader(manager);
   loader.setMeshoptDecoder(MeshoptDecoder);
+  let ktx2 = null; // Basis transcoder (vendored in js/vendor/basis, no CDN); needs the renderer to know which GPU formats exist
+  const useKtx2 = !!renderer && !/[?&]nokx\b/.test(location.search);
+  if (useKtx2) { try { ktx2 = new KTX2Loader(manager).setTranscoderPath('./js/vendor/basis/').detectSupport(renderer); loader.setKTX2Loader(ktx2); } catch (e) { console.warn('KTX2Loader unavailable', e); ktx2 = null; } }
   const loadGltf = (url) => new Promise((resolve, reject) => { loader.load(url, resolve, undefined, reject); });
   const keys = Object.keys(MODEL_FILES);
   const legacy = typeof location !== 'undefined' && /[?&]legacy\b/.test(location.search);
   const result = {};
   // 1) rigged models
   if (!legacy) {
-    await Promise.all(keys.map(key => loadGltf(SKINNED_FILES[key]).then(gltf => {
+    const loadSkinned = key => ktx2
+      ? loadGltf(ktx2Url(SKINNED_FILES[key])).catch(e => { console.warn('KTX2 model failed, using the WebP original:', key, e); return loadGltf(SKINNED_FILES[key]); })
+      : loadGltf(SKINNED_FILES[key]);
+    await Promise.all(keys.map(key => loadSkinned(key).then(gltf => {
       if (!gltf.animations?.length) throw new Error('no animations in ' + SKINNED_FILES[key]);
       prepareMeshes(gltf.scene);
       result[key] = { skinned: gltf };
@@ -375,6 +387,7 @@ export async function preloadHeroModels(onProgress) {
     const scenes = (slots[key] || []).filter(Boolean);
     result[key] = (!slots[key].failed && scenes.length) ? scenes : null;
   }
+  ktx2?.dispose?.(); // frees the transcoder workers (textures are already decoded)
   onProgress?.(1, 'done');
   return result;
 }

@@ -47,7 +47,14 @@ const gpuProfile = (() => {
   return { safe, xbox, edge, gpu, maxTex, halfFloatRT, texCap: safe ? 1024 : Math.min(4096, maxTex) };
 })();
 const _capped = new WeakMap(); // texture -> cap it was last checked against
+function capCompressed(t, cap) { // KTX2 texture: drop the top mip levels until it is <= cap px (the file ships every mip level); no re-encode, no canvas
+  const mm = t.mipmaps; if (!mm || mm.length < 2) return;
+  let drop = 0; while (drop < mm.length - 1 && Math.max(mm[drop].width, mm[drop].height) > cap) drop++;
+  if (!drop) return;
+  t.dispose(); t.mipmaps = mm.slice(drop); t.image = { width: t.mipmaps[0].width, height: t.mipmaps[0].height }; t.needsUpdate = true;
+}
 function capTexture(t, cap) { // downscale an image texture to <= cap px (keeps aspect); safe before or after upload
+  if (t?.isCompressedTexture) { const prev = _capped.get(t); if (prev === undefined || prev > cap) { _capped.set(t, cap); capCompressed(t, cap); } return; }
   if (!t || _capped.get(t) <= cap || t.isRenderTargetTexture || t.isDataTexture || t.isCompressedTexture || t.isCubeTexture) return;
   const im = t.image, w = im?.width, h = im?.height; _capped.set(t, cap);
   if (!w || !h || (w <= cap && h <= cap)) return;
@@ -283,7 +290,7 @@ preloadHeroModels((p, url) => {
   const name = typeof url === 'string' ? url.split('/').pop() : '';
   const pretty = name && name.includes('_meshopt') ? `Loading ${name}` : 'Loading heroes…';
   setLoad(p, pretty);
-}).then(models => {
+}, renderer).then(models => {
   modelCache = models || null;
   let fallback = false;
   for (const h of everyone) {
