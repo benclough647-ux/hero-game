@@ -56,6 +56,7 @@ export function chooseVillainAttack(r = Math.random()) {
 }
 // Ally hero attack mix (Ben): when Tiger or Centurion is the AI ally, each attack decision is
 // 25% that hero's RT special (roar blast / eye beam), 25% grab, 50% punch. Thrug as an ally keeps the villain mix.
+export const FOE_BEAM = { charge: 1.2, range: 90 }; // enemy Temper Tiger (pause menu): beam wind-up (s, = TORNADO.telegraph) and the range he starts it from. His beam takes Thrug's tornado slot: TORNADO.chance per think, TORNADO.cd between uses
 export const ALLY_ATK = { blast: 0.25, grab: 0.25, punch: 0.50 };
 export function chooseAllyHeroAttack(r = Math.random()) {
   if (r < ALLY_ATK.blast) return 'blast';
@@ -241,7 +242,7 @@ export class Combat {
   chooseAttack(r) { return chooseVillainAttack(r); }
   chooseAllyAttack(r) { return chooseAllyHeroAttack(r); }
   // Tiger / Centurion as the AI ally may use their player RT beam; villains (including Thrug) may not.
-  isBeamAlly(h) { return !!(h && this.ally === h && h !== this.player && (h.key === 'tiger' || h.key === 'centurion' || h.key === 'blackFeud')); }
+  isBeamAlly(h) { return !!(h && ((this.ally === h && h !== this.player && (h.key === 'tiger' || h.key === 'centurion' || h.key === 'blackFeud')) || (h._tigerFoe && h !== this.player))); } // (h._tigerFoe: the pause-menu Enemy Temper Tiger rolls the same blast / grab / punch mix as the ally)
 
   // ---------- AI brains (one per villain) ----------
   brainOf(v) {
@@ -414,7 +415,7 @@ export class Combat {
     const kind = type === 'grab' ? 'grab' : type;
     const move = type === 'grab' ? 'tackle' : type;
     if (!this.canAct(h) || (h.cd[move] ?? 0) > 0) return false;
-    if (move === 'blast' && (h.def.villain || (this.player && h !== this.player && !this.isBeamAlly(h)))) return false; // beams: player, or Tiger / Centurion as ally (never villains / Thrug)
+    if (move === 'blast' && ((h.def.villain && !h._tigerFoe) || (this.player && h !== this.player && !this.isBeamAlly(h)))) return false; // beams: player, or Tiger / Centurion as ally (never villains / Thrug)
     h.aim.copy(aim).normalize();
     if (move === 'tackle' && (h.def.noFly || h.groundOnly)) { h.aim.y = 0; if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); } // Black Feud: the grab lunge runs along the ground
     h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
@@ -840,7 +841,7 @@ export class Combat {
     this.stats.hits.push({ t: this.t, kind: 'ram', amount: 0, speed: sp, target: v.key, attacker: P.key });
     this.damage(v, 6 + 0.08 * sp, P, 'ram', { speed: sp });
     if (v.ko) { this.releaseGrab(P); P.action = null; v.vel.copy(dir).multiplyScalar(sp * 0.9); this.startRagdoll(v, 12); return; }
-    if (this.isEnemyThrug(v) && Math.random() < C_GRAB_COUNTER.chance) this.counter(v, P);
+    if ((this.isEnemyThrug(v) || this.isTigerFoe(v)) && Math.random() < C_GRAB_COUNTER.chance) this.counter(v, P);
   }
   ramRelease(a, why) {
     const act = a.action, v = a.grabbing; if (!v) { a.action = null; return; }
@@ -870,7 +871,7 @@ export class Combat {
   }
   grab(a, b) {
     if (b.invulnT > 0 || b.slammedBy) return;
-    const thrugCounter = this.isEnemyThrug(b) && Math.random() < C_GRAB_COUNTER.chance;
+    const thrugCounter = (this.isEnemyThrug(b) || this.isTigerFoe(b)) && Math.random() < C_GRAB_COUNTER.chance;
     const rel = t1.copy(a.vel).sub(b.vel).length();
     a.grabbing = b; b.grabbedBy = a; this.clearWarn(b); b.action = null; b.knockT = 0; b.state = 'air';
     const act = a.action; act.warn = false; act.grabT = 0; act.carryDir = a.aim.clone(); if (act.carryDir.y < -0.3) act.carryDir.y = -0.3; act.carryDir.normalize();
@@ -947,7 +948,7 @@ export class Combat {
   chokeStep(dt, a, b) {
     const act = a.action, isP = a === this.player, inp = isP ? this.pInp : null, B = isP ? null : this.brainOf(a);
     // Enemy Villain C's grab (choke holds, charged punches, spins, face slams) runs 3x faster than A/B.
-    const grabMul = (a.def.tornado && !a.playable && !isP) ? (a.def.grabSpeed || 3) : 1;
+    const grabMul = ((a.def.tornado || a._tigerFoe) && !a.playable && !isP) ? (a.def.grabSpeed || 3) : 1;
     const gdt = dt * grabMul; act.grabMul = grabMul;
     act.holdT += gdt;
     const F = V(Math.sin(a.yaw), 0, Math.cos(a.yaw));
@@ -1119,6 +1120,7 @@ export class Combat {
     b.vel.set(0, 0, 0); b.yaw = a.yaw; b.state = 'air'; b.knockT = 0.2; b.action = null;
   }
   // ---- grab counter (player only on Y; enemy Thrug auto-counters 50% of grabs) ----
+  isTigerFoe(h) { return !!(h && h._tigerFoe && !h.playable && h !== this.player && h !== this.ally); } // enemy Temper Tiger: shares Thrug's enemy counter / recovery / grab-speed rules
   isEnemyThrug(h) {
     return !!(h && h.key === 'villainC' && h.def?.tornado && !h.playable && h !== this.player && h !== this.ally);
   }
@@ -1145,7 +1147,7 @@ export class Combat {
     this.stats.hits.push({ t: this.t, kind: 'legGrab', amount: 0, target: v.key, attacker: a.key });
     if (v === this.player) this.hud?.say(`${a.def.name} grabbed your leg! Y to counter`);
     whooshSound(a.def.style === 'fire');
-    if (this.isEnemyThrug(v) && Math.random() < C_GRAB_COUNTER.chance) this.legCounter(v, a);
+    if ((this.isEnemyThrug(v) || this.isTigerFoe(v)) && Math.random() < C_GRAB_COUNTER.chance) this.legCounter(v, a);
   }
   releaseLeg(a) { const v = a.legGrabbing; if (v) { v.legGrabbedBy = null; v.legAlpha = undefined; } a.legGrabbing = null; if (a.action?.type === 'leggrab') a.action = null; }
   legSwingStep(dt, a, v) {
@@ -1392,7 +1394,7 @@ export class Combat {
   // Enemy Villain C only: 50% chance to cut a knockback/ragdoll short, right himself and re-engage.
   // recoverRng can be replaced in tests for a seeded roll (0..1, recover if < chance).
   maybeMidKnockRecover(h, dt) {
-    if (!h || h.ko || h === this.player || h.playable || !h.def.tornado) return;
+    if (!h || h.ko || h === this.player || h.playable || !(h.def.tornado || h._tigerFoe)) return;
     if (h.grabbedBy || h.legGrabbedBy || h.slammedBy || h.finishedBy) return;
     const rd = h.ragdoll, knocking = h.knockT > 0;
     if (!rd && !knocking) { h._recoverRoll = null; return; }
@@ -1549,10 +1551,12 @@ export class Combat {
   eyeBeamStep(dt, a, b, act) {
     const roar = a.def.style === 'fire', C = roar ? ROAR : EYE, kind = roar ? 'roar' : 'eyebeam';
     const isP = a === this.player, inp = isP ? this.pInp : null;
+    const foe0 = !!a._tigerFoe; // pause-menu Enemy Temper Tiger: his beam hunts the player / ally instead
     if (!act.sfx) act.sfx = (roar ? roarSound() : laserSound()) || { stop() {} }; // roar sample / laser start -> loop -> tail
-    a.eyeGlow = Math.min(1, act.t / C.charge);
+    const chg = foe0 ? FOE_BEAM.charge : C.charge; // longer wind-up for the enemy Tiger so the player can react
+    a.eyeGlow = Math.min(1, act.t / chg);
     const mid = this.beamOrigin(a, V());
-    const okTgt = h => h && !h.ko && h !== a && h !== this.player;
+    const okTgt = h => h && !h.ko && h !== a && (foe0 || h !== this.player);
     const aimTgt = okTgt(b) ? b : (okTgt(act.target) ? act.target : null);
     const lock = isP ? this.lockTarget() : null;
     let dir;
@@ -1562,7 +1566,7 @@ export class Combat {
       dir = (d < 260 && (to.dot(fwd) > C.snap || d < 5)) ? to : fwd.clone().normalize(); }
     else dir = fwd.clone().normalize();
     a.aim.lerp(dir, Math.min(1, dt * 14)).normalize(); dir = a.aim.clone();
-    if (act.t < C.charge) { // wind-up
+    if (act.t < chg) { // wind-up
       a.beamTarget = mid.clone().addScaledVector(dir, 30); this.eyeBeam = { owner: a, on: false, roar, bolt: !!a.def.lightning, sfx: act.sfx };
       if (roar) { // embers gathering at the mouth
         for (let i = 0; i < 6; i++) { const p = t3.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).normalize().multiplyScalar(0.5 + Math.random() * 0.7).add(mid); this.fx.fire.emit(p, t4.subVectors(mid, p).multiplyScalar(5), 0.18, this.cFire0, this.cFire1); }
@@ -1581,8 +1585,8 @@ export class Combat {
     }
     // the first villain along the beam takes it (either villain, not only the aimed one). Never the player or the firer.
     let cb = null, hv = null;
-    for (const v of this.enemies) {
-      if (!v || v.ko || v === a || v === this.player) continue;
+    for (const v of (foe0 ? [this.player, this.ally] : this.enemies)) {
+      if (!v || v.ko || v.parked || v.disposed || v === a || (!foe0 && v === this.player)) continue;
       const c = this.chest(v, V()), tc = clamp(t1.copy(c).sub(mid).dot(dir), 0, C.range);
       const hitR = C.hitR; // Tiger's beam uses exactly the eye beam's hit radius
       if (tc < len && t3.copy(mid).addScaledVector(dir, tc).distanceTo(c) < hitR) { len = tc; hit = 'enemy'; cb = c; hv = v; }
@@ -1620,7 +1624,7 @@ export class Combat {
   }
   endEyeBeam(a, b, act, dir, end) {
     const roar = a.def.style === 'fire', kind = roar ? 'roar' : 'eyebeam';
-    const foe = b && b !== a && b !== this.player && !(this.ally && b === this.ally);
+    const foe = b && b !== a && (a._tigerFoe || (b !== this.player && !(this.ally && b === this.ally)));
     if (foe && act.hitT > 0 && !b.ko && !b.grabbedBy) { // explosion on the victim: final shove scaled by how long the beam held them
       const k = Math.min(1, act.hitT / 1.0), m = b.def.mass;
       this.damage(b, 6 + 10 * k, a, kind, { charge: +k.toFixed(2), final: true });
@@ -1939,11 +1943,14 @@ export class Combat {
       if (ai.def.tornado && !ai.playable && (ai.cd.tornado || 0) <= 0 && d <= TORNADO.galeR + 10 && (this.forceTornado || Math.random() < TORNADO.chance) && (this.enemies.length < 2 || (this.canStartAttack(ai) && !busy && !this.enemies.some(e => e !== ai && !e.ko && e.action?.type === 'tornado')))) { // (several Thrugs: one telegraph / one hold on the player at a time)
         if (this.startTornado(ai, player)) { C.lastAtk = this.wt; return inp; }
       }
-      const beamAlly = this.isBeamAlly(ai);
+      if (ai._tigerFoe && (ai.cd.tornado || 0) <= 0 && d <= FOE_BEAM.range && !(player.grabbedBy || player.legGrabbedBy) && (this.forceFoeBeam || Math.random() < TORNADO.chance) && (this.enemies.length < 2 || (this.canStartAttack(ai) && !busy && !this.enemies.some(e => e !== ai && !e.ko && e.action?.type === 'blast')))) { // enemy Temper Tiger: his fire beam is the special in Thrug's tornado slot (same chance, cooldown, one-at-a-time rule)
+        if (this.start(ai, 'blast', dir, player)) { ai.cd.tornado = TORNADO.cd; C.lastAtk = this.wt; C.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ai.key, type: 'blast' }); if (C.starts.length > 80) C.starts.shift(); B.mode = 'circle'; return inp; }
+      }
+      const beamAlly = this.isBeamAlly(ai) && !ai._tigerFoe; // (the enemy Tiger uses the plain villain mix like Thrug: 25% grab / 50% punch / 25% tackle)
       let type = beamAlly ? this.chooseAllyAttack() : this.chooseAttack();
       // Ally Tiger / Centurion RT special: same start() / beam path as the player, aimed at the chased foe.
       if (type === 'blast') {
-        const range = ai.def.style === 'fire' ? ROAR.range : EYE.range;
+        const range = ai._tigerFoe ? FOE_BEAM.range : ai.def.style === 'fire' ? ROAR.range : EYE.range;
         const pBusy = player.grabbedBy || player.legGrabbedBy;
         if ((ai.cd.blast || 0) <= 0 && !pBusy && d <= range && this.canStartAttack(ai)) {
           if (this.start(ai, 'blast', dir, player)) {
