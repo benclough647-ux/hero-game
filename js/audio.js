@@ -10,7 +10,7 @@ export function unlockAudio() {
       for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
     }
     if (ctx.state === 'suspended') ctx.resume();
-    loadRoar(); loadSfx();
+    loadRoar(); loadTackleRoar(); loadSfx();
   } catch (e) { /* audio is optional */ }
 }
 // Slow motion: sounds started by the world (villains, their hits, projectiles, ragdoll crashes) drop in pitch with
@@ -95,6 +95,30 @@ export function whooshSound(fire) {
   if (fire) noise(t + 0.02, 0.3, 'lowpass', 1800, 400, 0.35, 0.02);
 }
 
+// Temper Tiger tackle roar (Ben t245u/t262u): the roar clip Ben supplied, played when a Tiger-controlled hero (player or ally)
+// flies into an enemy and grabs it, or drives a grabbed enemy forward out of the hold. Same master path as the other SFX;
+// gain 0.6 sits under the punch impacts (0.65-1.1). 1 s cooldown so it never stacks on itself. Ogg Vorbis, AAC fallback.
+const tRoar = { buf: null, loading: false, error: null, last: -10, plays: 0, skipped: 0 };
+if (typeof window !== 'undefined') window.__tackleRoar = tRoar;
+export const TACKLE_ROAR = { gain: 0.6, cooldown: 1.0 };
+function loadTackleRoar() {
+  if (tRoar.buf || tRoar.loading || !ctx) return; tRoar.loading = true;
+  const a = document.createElement('audio'), ogg = a.canPlayType && a.canPlayType('audio/ogg; codecs="vorbis"');
+  const url = new URL('../assets/audio/tiger_tackle_roar.' + (ogg ? 'ogg' : 'm4a'), import.meta.url).href; tRoar.url = url;
+  fetch(url).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
+    .then(ab => new Promise((res, rej) => ctx.decodeAudioData(ab, res, rej)))
+    .then(b => { tRoar.buf = b; }, e => { tRoar.error = String(e?.message || e); })
+    .finally(() => { tRoar.loading = false; });
+}
+export function tigerTackleRoar() {
+  unlockAudio(); if (!ctx || ctx.state !== 'running') return false;
+  if (!tRoar.buf) { loadTackleRoar(); return false; }
+  const n = ctx.currentTime;
+  if (n - tRoar.last < TACKLE_ROAR.cooldown) { tRoar.skipped++; return false; }
+  tRoar.last = n; tRoar.plays++;
+  play(tRoar.buf, n + 0.005, 1, TACKLE_ROAR.gain);
+  return true;
+}
 // Tiger roar blast: the tiger roar sample (slight random pitch each time) layered over a looping fire roar
 // (band-passed noise + low rumble). Falls back to a synth growl if the sample hasn't loaded. stop() fades it all out.
 export function roarSound() {

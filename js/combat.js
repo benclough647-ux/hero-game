@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { PLAYER_GRAB, Hero } from './heroes.js';
 import { BoltBeam } from './blackfeud.js';
-import { whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx, sonicBoomSound } from './audio.js';
+import { tigerTackleRoar, whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx, sonicBoomSound } from './audio.js';
 // Combat: the player (Tiger or Centurion) vs two computer-controlled villains at once (coordinated: one grab at a time,
 // staggered attacks), beams (Tiger roar blast / Centurion eye beam) for the player and for those two as an AI ally,
 // tackle-grab that can smash the target into buildings, super punch with ragdoll, momentum-based damage,
@@ -889,6 +889,7 @@ export class Combat {
     act.mode = 'hold'; act.holdT = 0; b.endSuper?.(); a.endSuper?.(); b.ragdoll = null;
     if (a.key === 'villainC') { act.oneHand = true; act.throat = true; } // Thrug: one-handed throat grab (enemy and playable)
     a.vel.multiplyScalar(0.25);
+    if (a.key === 'tiger' && (a === this.player || a === this.ally) && b !== this.ally && b !== this.player) tigerTackleRoar(); // Ben t245u: Tiger roars when flying into an enemy (tackle grab)
     if (thrugCounter) { this.counter(b, a); return; }
     if (a !== this.player) { const B = this.brainOf(a); B.chokeT = 1 + Math.random() * 2; B.chokeOpt = ['punch', 'spin', 'drive'][Math.floor(Math.random() * 3)]; B.chokeCharge = 0.45 + Math.random() * 0.55; }
     this.shakeNear(a.pos, 0.3 + rel / 400); this.fx.flash(this.chest(b, t2), a.def.style === 'fire' ? 0xff7020 : 0xfff0c0, 30, 0.2);
@@ -972,6 +973,7 @@ export class Combat {
         this.fx.shockwaveOriented?.(this.chest(a, V()).addScaledVector(dir, -0.6), dir, a.def.style === 'fire' ? 0xff8a30 : 0xe8e2d0, 14, 0.45, 0.7);
         if (a.def.style === 'fire') a.fireBurst(a.pos, 60, 16); else this.burst(this.chest(a, V()), a, 30, 10);
         whooshSound(a.def.style === 'fire'); this.shakeNear(a.pos, 0.3);
+        if (a.key === 'tiger' && (a === this.player || a === this.ally)) tigerTackleRoar(); // Ben t245u: Tiger roars on the tackle out of the grab
         return;
       }
       if (!pick && act.holdT >= CHOKE.hold) { this.breakFree(a, b); return; }
