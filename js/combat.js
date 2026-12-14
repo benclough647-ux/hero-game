@@ -938,7 +938,7 @@ export class Combat {
     const nb = victim.anim?.B?.('neck');
     if (nb && victim.rig.root.visible !== undefined) { victim.rig.root.updateMatrixWorld(true); neck = nb.getWorldPosition(t3).sub(victim.pos); if (neck.y < 0.5 || neck.length() > 3) neck = null; }
     if (!neck) neck = t3.set(0, 1.5 * victim.def.height / 1.83, 0);
-    victim.pos.copy(fist).sub(neck).addScaledVector(F, 0.16);
+    victim.pos.copy(fist).sub(neck).addScaledVector(F, victim.def.holdGap ?? 0.16); // bigger Tiger: 0.21 so his neck/traps clear the grabber's fist
     victim.vel.copy(att.vel); victim.yaw = att.yaw + Math.PI; victim.state = 'air'; victim.knockT = 0;
   }
   // ---- choke hold options (player: X charged punch / B spin throw / LS forward drive; AI picks after 1-3 s) ----

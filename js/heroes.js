@@ -167,7 +167,7 @@ function centurionModel() {
 }
 
 export const HERO_DEFS = {
-  tiger: { name: 'TEMPER TIGER', height: 2.13, build: tigerModel, run: 15, sprint: 26, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 3, tackleSpeed: 210, mass: 1.3,
+  tiger: { name: 'TEMPER TIGER', height: 2.28, holdGap: 0.21, build: tigerModel, run: 15, sprint: 26, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 3, tackleSpeed: 210, mass: 1.3,
     capeColor: 0xb01010, style: 'fire' },
   centurion: { name: 'CENTURION', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0,
     clavLift: 0 }, // shoulder layer: corr_* morph targets in cent_skinned.glb are always driven; clavLift = optional clavicle lift (0 = off, try 0.3)
@@ -1457,14 +1457,14 @@ export class Hero {
     for (let i = 0; i < steps; i++) {
       this.pos.addScaledVector(this.vel, dt / steps);
       const px = this.pos.x, pz = this.pos.z, pvx = this.vel.x, pvz = this.vel.z;
-      floor = city.collide(this.pos, this.vel, 0.35 * (fire ? 1.3 : 1));
+      floor = city.collide(this.pos, this.vel, 0.35 * (fire ? 1.53 : 1));
       const cdx = this.pos.x - px, cdz = this.pos.z - pz, cd = Math.hypot(cdx, cdz);
       if (cd > 1e-4) { // slammed into a building face at speed: dust plume, debris, crater
         const nx = cdx / cd, nz = cdz / cd, into = -(pvx * nx + pvz * nz);
         if (bf && !this._wallHit) this._wallHit = { nx, nz, into, hs: Math.hypot(pvx, pvz) };
         const wallRunHit = bf && (this.wallRun || (d.wallRun && this.superSprint && this.state === 'ground' && into > WALLRUN.minInto)); // a wall-run, not a crash
         if (into > 60 && !wallRunHit && this.t - (this.lastCrashT ?? -9) > 0.35) {
-          this.lastCrashT = this.t; const r = 0.35 * (fire ? 1.3 : 1);
+          this.lastCrashT = this.t; const r = 0.35 * (fire ? 1.53 : 1);
           const hp = V(this.pos.x - nx * r, this.pos.y + 1.0, this.pos.z - nz * r), n = V(nx, 0, nz);
           const pw = this.fx.crash(hp, n, momentumSpeed(into, d.mass), 'wall'); this.fx.impact(hp, n, Math.min(2, into / 100), false); Hero.onCrash?.(hp, this.fx.crashShake(pw));
         }
