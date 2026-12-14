@@ -110,8 +110,8 @@ const ENEMY_OPTIONS = [
   { key: 'vertrumites', label: 'Vertrumites' }, // Villain A and Villain B models, alternating A, B, A, B, A
   { key: 'villainC', label: 'Thrug' },
   { key: 'swat', label: 'SWAT' }, // a squad of 8 on foot (Enemy Number does not apply)
+  { key: 'tiger', label: 'Temper Tiger' }, // the enemy Temper Tiger (alone; Enemy Number does not apply)
 ];
-let tigerSide = 'ally'; // 'ally' | 'enemy' — pause-menu "Temper Tiger" (default ally = the game as before)
 let tigerFoe = null; // the ONE enemy Temper Tiger body (a skeleton clone of the loaded Tiger, created the first time Enemy is picked, parked when Ally)
 const extraVerts = []; // Vertrumites beyond the canonical A (slot 0) and B (slot 1): SkeletonUtils clones in slot order (2, 3, 4)
 let menuOpen = false, pausedByMenu = false, menuCursor = 0, menuRepeat = 0, menuStick = 0;
@@ -654,9 +654,19 @@ function labelEnemies() { // "THRUG 2" ... only when there is more than one of a
 // Make the fight match the pause-menu choice (Select Enemy + Enemy Number). Idempotent: call it again after any change.
 function reconcileEnemies(P) {
   const n = Math.max(1, Math.min(MAX_ENEMIES, enemyCount | 0));
+  if (tigerFoe && !tigerFoe.disposed && !tigerFoe.parked && enemySelect !== 'tiger') parkOut(tigerFoe); // any other enemy choice removes the enemy Tiger
   if (enemySelect === 'cycle') {
     for (const e of [...extraVerts]) retire(e);
     restoreNormalCycle(P); return;
+  }
+  if (enemySelect === 'tiger') {
+    for (const e of [...extraVerts]) retire(e);
+    disposeSwatSquad(); parkEnemyThrug();
+    const A0 = starterOf('villainA'), B0 = starterOf('villainB');
+    useStarter(A0, false, P); useStarter(B0, false, P);
+    if (ally && ally.key === 'tiger' && ally !== P) setAlly(null); // the real Tiger cannot also be on your side
+    if (!placeTigerFoe(P)) hud.say('Enemy Tiger unavailable (model not loaded)');
+    wave = 'ab'; cSpawned = false; labelEnemies(); return;
   }
   const A = starterOf('villainA'), B = starterOf('villainB');
   if (enemySelect !== 'swat') disposeSwatSquad();
@@ -699,7 +709,8 @@ function setEnemySelect(key) {
   if (key === enemySelect) return;
   enemySelect = key;
   reconcileEnemies(heroes[idx]);
-  if (key !== 'cycle') hud.say(`Enemy: ${enemyOptionLabel(key)} x${enemyCount}`);
+  if (key === 'tiger') hud.say('Enemy: Temper Tiger');
+  else if (key !== 'cycle') hud.say('Enemy: ' + enemyOptionLabel(key) + ' x' + enemyCount);
 }
 function setEnemyCount(k) {
   k = Math.max(1, Math.min(MAX_ENEMIES, Math.round(+k) || 1));
@@ -707,7 +718,7 @@ function setEnemyCount(k) {
   enemyCount = k;
   if (enemySelect !== 'cycle') { reconcileEnemies(heroes[idx]); hud.say(`Enemy Number: ${k}`); }
 }
-// ---- Temper Tiger: Ally / Enemy (pause menu) ----
+// ---- Enemy Temper Tiger (pause-menu Select Enemy = Temper Tiger) ----
 // Ally = the existing Tiger (character / ally, unchanged). Enemy = a separate Tiger body in the villains list driven by the existing villain AI
 // (punch / grab / flying tackle with the 1.2 s warning, plus the ally-style beam mix), shown on the right-hand HP bars, targetable, damageable and
 // respawned ~4 s after he falls. The real Tiger can then not be your ally (parked unless you play him). One body only: re-picking Enemy reuses it.
@@ -729,29 +740,14 @@ function placeTigerFoe(P) {
   combat.reset(e, P.pos); combat.respawnNear(e, P, enemyAngle(P, 2, 3), 50);
   return e;
 }
-function setTigerSide(side) {
-  if (side !== 'ally' && side !== 'enemy') return;
-  const P = heroes[idx];
-  if (side === 'enemy') {
-    if (ally && ally.key === 'tiger' && ally !== P) setAlly(null); // the real Tiger cannot also be on your side
-    const e = placeTigerFoe(P);
-    if (!e) { hud.say('Enemy Tiger unavailable (model not loaded)'); return; }
-    tigerSide = 'enemy'; hud.say('Temper Tiger: Enemy');
-  } else {
-    tigerSide = 'ally';
-    if (tigerFoe && !tigerFoe.disposed) parkOut(tigerFoe); // lets go of anyone he holds, hides him; the villain AI and bars skip parked bodies
-    if (P.key !== 'tiger' && !ally) setAlly('tiger'); // picking Ally puts Tiger beside you (if you are not him and have no other ally)
-    hud.say('Temper Tiger: Ally');
-  }
-}
+// (Enemy Temper Tiger is spawned / parked by reconcileEnemies when Select Enemy is set to / away from 'tiger'.)
 function pauseRows() {
   const P = heroes[idx];
   return [
     { label: 'Character', value: P?.def?.name || '' },
     { label: 'Ally', value: ally && ally !== P ? ally.def.name : 'No ally' },
     { label: 'Select Enemy', value: enemyOptionLabel() },
-    { label: 'Enemy Number', value: String(enemyCount), disabled: enemySelect === 'cycle' || enemySelect === 'swat' }, // applies to Vertrumites / Thrug only (SWAT is always 8)
-    { label: 'Temper Tiger', value: tigerSide === 'enemy' ? 'Enemy' : 'Ally' },
+    { label: 'Enemy Number', value: String(enemyCount), disabled: enemySelect === 'cycle' || enemySelect === 'swat' || enemySelect === 'tiger' }, // applies to Vertrumites / Thrug only (SWAT is always 8)
     { label: 'Resume', value: '' },
   ];
 }
@@ -776,7 +772,7 @@ function cycleArr(arr, cur, dir) {
   return arr[(i + dir + arr.length * 8) % arr.length];
 }
 function applyMenu(dir) { // dir -1 / +1 cycles the selected row; 0 confirms
-  const P = heroes[idx], chars = playableRoster(), allies = [null, ...chars.filter(h => h !== P && !(tigerSide === 'enemy' && h.key === 'tiger'))]; // (Enemy Tiger: the real Tiger is not offered as an ally)
+  const P = heroes[idx], chars = playableRoster(), allies = [null, ...chars.filter(h => h !== P && !(enemySelect === 'tiger' && h.key === 'tiger'))]; // (Enemy Tiger: the real Tiger is not offered as an ally)
   if (menuCursor === 0) {
     const next = cycleArr(chars, P, dir || 1); if (next && next !== P) switchHero(next.key);
   } else if (menuCursor === 1) {
@@ -787,8 +783,6 @@ function applyMenu(dir) { // dir -1 / +1 cycles the selected row; 0 confirms
     setEnemySelect(cycleArr(ENEMY_OPTIONS.map(o => o.key), enemySelect, dir || 1));
   } else if (menuCursor === 3) {
     if (enemySelect !== 'cycle' && enemySelect !== 'swat') setEnemyCount(((enemyCount - 1 + (dir || 1) + MAX_ENEMIES * 4) % MAX_ENEMIES) + 1);
-  } else if (menuCursor === 4) {
-    setTigerSide(tigerSide === 'enemy' ? 'ally' : 'enemy'); // Left / Right / A all flip it (two choices)
   } else if (dir === 0) closeMenu();
   hud.renderPause(menuState());
 }
@@ -904,7 +898,7 @@ function combatFrame(dt, inp) {
   if (P.ko && (P.koT += dt) > 3.2) { combat.reset(P, P.pos.clone().setY(city.heightAt(P.pos.x, P.pos.z))); hud.say('Back on your feet'); }
   for (const v of villains) if (v.ko && !v.disposed && !v.parked && !v.playable) v.koT += wdt;
   stepSwatSpawns();
-  if (tigerFoe && !tigerFoe.disposed && tigerSide === 'enemy' && !tigerFoe.parked && tigerFoe.ko && tigerFoe.koT > 4) combat.respawnNear(tigerFoe, P, enemyAngle(P, 2, 3), 50); // enemy Tiger comes back ~4 s after he falls, whatever the wave / Select Enemy mode
+  if (tigerFoe && !tigerFoe.disposed && enemySelect === 'tiger' && !tigerFoe.parked && tigerFoe.ko && tigerFoe.koT > 4) combat.respawnNear(tigerFoe, P, enemyAngle(P, 2, 3), 50); // enemy Tiger comes back ~4 s after he falls, whatever the wave / Select Enemy mode
   const A = starterOf('villainA'), B = starterOf('villainB');
   const liveC = liveEnemyThrug();
   if (enemySelect !== 'cycle') {
@@ -1009,7 +1003,7 @@ window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, ge
   setPaused(v) { paused = v; }, get paused() { return paused; }, get menuOpen() { return menuOpen; },
   get modelCache() { return modelCache; }, disposeSwat: disposeSwatSquad,
   spawnSwatSquad: (n = SWAT_SQUAD) => spawnSwatSquad(heroes[idx], n, true), startSwatWave: () => startSwatWave(heroes[idx]), get swat() { return swatSquad; }, get swatQueued() { return swatQueue.length; },
-  openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect, get tigerSide() { return tigerSide; }, setTigerSide, get tigerFoe() { return tigerFoe; }, get enemyCount() { return enemyCount; }, setEnemyCount, MAX_ENEMIES, thrugKitStats, keepAssets,
+  openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect, get tigerFoe() { return tigerFoe; }, get enemyCount() { return enemyCount; }, setEnemyCount, MAX_ENEMIES, thrugKitStats, keepAssets,
   gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; }, get blackFeud() { return blackFeud; }, prepareBlackFeud,
   spawnTestEnemy() {
     if (!modelCache?.villainA?.skinned) return null;
