@@ -199,7 +199,7 @@ export const HERO_DEFS = {
 // Sprinting into a building runs straight up it (wallRun). Grabs stay on the ground; his 'drive' out of the hold is a run with
 // both hands round the enemy's neck instead of the flying tackle. Counter = Centurion's double kick at kickRate x speed.
 HERO_DEFS.blackFeud = { name: 'BLACK FEUD', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'speed', tackleSpeed: 90, mass: 1.0,
-  noFly: true, noBeam: true, doubleSprint: 2, wallRun: true, kickRate: 2, carryT: 1.6, flyHand: 'fist', thumbTuck: [0.5, 0.3, 0, 0], sprintArmSpread: 6, source: 'villainA' };
+  noFly: true, lightning: true, doubleSprint: 2, wallRun: true, kickRate: 2, carryT: 1.6, flyHand: 'fist', thumbTuck: [0.5, 0.3, 0, 0], sprintArmSpread: 6, source: 'villainA' };
 export const PLAYABLE = ['tiger', 'centurion'];
 export const VILLAINS = ['villainA', 'villainB'];
 
@@ -941,6 +941,7 @@ export class Hero {
     if (A.beamAct && A.beamW > 0.01) this.trackHead(A.beamW * (act?.beam && act.t < A.beamLoop[0] ? 0.2 : 1)); // light tracking during the wind-up so the head can rear back
     if (this.eyeGlowMat) { const gl = this.eyeGlow || 0; this.eyeGlowMat.opacity = Math.min(1, gl * 1.2); for (const m of this.eyeGlows) m.scale.setScalar(0.01 + this.glowSize * gl * (0.85 + 0.15 * Math.sin(this.t * 40))); }
     this.chokePose(dt);
+    if (this.def.lightning) this.boltPose(dt);
     // aim the striking arm at the target (pitch), compensating for whole-body lean
     if (!rd && act && !act.beam && (act.type === 'blast' || act.type === 'punch') && A.upperArmR) {
       const k = A.w[act.type] / Math.max(sum, 1e-3);
@@ -1106,6 +1107,18 @@ export class Hero {
     bone.getWorldQuaternion(_cq); const cur = _cv.set(0, 1, 0).applyQuaternion(_cq);
     _cd.setFromUnitVectors(cur, _cv2.copy(dir).normalize()); if (w < 1) _cd.slerp(_qI, 1 - w);
     _cq.premultiply(_cd); bone.parent.getWorldQuaternion(_cp); bone.quaternion.copy(_cp.invert().multiply(_cq)); bone.updateMatrixWorld(true);
+  }
+  // Black Feud RT: both arms thrust out along the aim, palms forward (the red lightning leaves his palms)
+  boltPose(dt) {
+    const A = this.anim, act = this.action; if (!A) return;
+    const on = !this.ragdoll && act && act.type === 'blast' && act.beam && !act.pending ? 1 : 0;
+    this.boltW = THREE.MathUtils.clamp((this.boltW || 0) + (on ? dt * 14 : -dt * 8), 0, 1); const w = this.boltW; if (w <= 0) return;
+    const e = w * w * (3 - 2 * w), B = A.B, Rt = _cr.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)), a = _c1.copy(this.aim).normalize();
+    this.rig.root.updateMatrixWorld(true);
+    for (const [side, k] of [['L', -1], ['R', 1]]) {
+      const d = _c2.copy(a).addScaledVector(Rt, 0.07 * k).normalize();
+      this.aimBone(B('upper_arm.' + side), d, e); this.aimBone(B('forearm.' + side), d, e); this.aimBone(B('hand.' + side), d, e * 0.9);
+    }
   }
   chokePose(dt) {
     const A = this.anim; if (!A) return;

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { PLAYER_GRAB, Hero } from './heroes.js';
+import { BoltBeam } from './blackfeud.js';
 import { whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx, sonicBoomSound } from './audio.js';
 // Combat: the player (Tiger or Centurion) vs two computer-controlled villains at once (coordinated: one grab at a time,
 // staggered attacks), beams (Tiger roar blast / Centurion eye beam) for the player and for those two as an AI ally,
@@ -214,6 +215,7 @@ export class Combat {
     const glowM = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.8, 1.5, 0.8), transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
     this.eyeMeshes = [0, 1].map(() => { const c = new THREE.Mesh(g, coreM), w = new THREE.Mesh(g, glowM); for (const m of [c, w]) { m.visible = false; m.frustumCulled = false; m.renderOrder = 6; scene.add(m); } return { c, w }; });
     this.eyeGlowM = glowM; this.eyeBeam = null; this._eyes = [V(), V()];
+    this.boltBeam = new BoltBeam(scene); this.cRed0 = new THREE.Color(7, 1.2, 0.6); this.cRed1 = new THREE.Color(2.4, 0.08, 0.05); // Black Feud RT: red lightning from both palms (one mesh)
     // roar blast cone: two additive shader cones (outer roiling fire + hot inner core), radius flares with distance
     const cg = new THREE.CylinderGeometry(1, 1, 1, 40, 32, true); cg.translate(0, 0.5, 0); cg.rotateX(Math.PI / 2);
     const mkCone = hot => new THREE.Mesh(cg, new THREE.ShaderMaterial({
@@ -229,7 +231,7 @@ export class Combat {
   chooseAttack(r) { return chooseVillainAttack(r); }
   chooseAllyAttack(r) { return chooseAllyHeroAttack(r); }
   // Tiger / Centurion as the AI ally may use their player RT beam; villains (including Thrug) may not.
-  isBeamAlly(h) { return !!(h && this.ally === h && h !== this.player && (h.key === 'tiger' || h.key === 'centurion')); }
+  isBeamAlly(h) { return !!(h && this.ally === h && h !== this.player && (h.key === 'tiger' || h.key === 'centurion' || h.key === 'blackFeud')); }
 
   // ---------- AI brains (one per villain) ----------
   brainOf(v) {
@@ -402,13 +404,12 @@ export class Combat {
     const kind = type === 'grab' ? 'grab' : type;
     const move = type === 'grab' ? 'tackle' : type;
     if (!this.canAct(h) || (h.cd[move] ?? 0) > 0) return false;
-    if (move === 'blast' && h.def.noBeam) return false; // Black Feud has no RT special yet
     if (move === 'blast' && (h.def.villain || (this.player && h !== this.player && !this.isBeamAlly(h)))) return false; // beams: player, or Tiger / Centurion as ally (never villains / Thrug)
     h.aim.copy(aim).normalize();
     if (move === 'tackle' && h.def.noFly) { h.aim.y = 0; if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); } // Black Feud: the grab lunge runs along the ground
     h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
     h.cd[move] = MOVES[move].cd;
-    if (move === 'blast' && (h.def.style === 'clean' || h.def.style === 'fire')) { Object.assign(h.action, { beam: true, dur: 99, onT: 0, hitT: 0, dmgAcc: 0 }); h.cd.blast = 0; }
+    if (move === 'blast' && (h.def.style === 'clean' || h.def.style === 'fire' || h.def.lightning)) { Object.assign(h.action, { beam: true, dur: 99, onT: 0, hitT: 0, dmgAcc: 0 }); h.cd.blast = 0; }
     const villainAtk = h !== this.player && !!h.def.villain && !h.playable && (kind === 'punch' || kind === 'grab' || kind === 'tackle');
     if (villainAtk) {
       // 1.2 s world-time wind-up: warning on now, the lunge / charge starts later so the hit lands at impactAt
@@ -1515,12 +1516,13 @@ export class Combat {
     if (this.sfxLog.length > 60) this.sfxLog.shift();
   }
   burst(p, a, n, s) {
-    const fire = a.def.style === 'fire', P = fire ? this.fx.fire : this.fx.spark, c0 = fire ? this.cFire0 : this.cGold0, c1 = fire ? this.cFire1 : this.cGold1;
+    const fire = a.def.style === 'fire', P = fire ? this.fx.fire : this.fx.spark, c0 = fire ? this.cFire0 : a.def.lightning ? this.cRed0 : this.cGold0, c1 = fire ? this.cFire1 : a.def.lightning ? this.cRed1 : this.cGold1;
     for (let i = 0; i < n; i++) P.emit(p, t4.set((Math.random() - .5) * s * 2, (Math.random() - .5) * s * 2, (Math.random() - .5) * s * 2), 0.25 + Math.random() * 0.35, c0, c1);
   }
 
   // ---------- player beam moves: Centurion eye beam / Tiger roar blast ----------
   beamOrigin(a, out) {
+    if (a.def.lightning && a.fists) { const p0 = this.handPos(a, t5), p1 = this.fistL(a, t6); return out.copy(p0).add(p1).multiplyScalar(0.5); } // Black Feud: between his palms
     if (a.mouth) return a.mouthPosition(out);
     const e = a.eyePositions?.(this._eyes);
     if (e) return out.copy(e[0]).add(e[1]).multiplyScalar(0.5);
@@ -1544,7 +1546,7 @@ export class Combat {
     else dir = fwd.clone().normalize();
     a.aim.lerp(dir, Math.min(1, dt * 14)).normalize(); dir = a.aim.clone();
     if (act.t < C.charge) { // wind-up
-      a.beamTarget = mid.clone().addScaledVector(dir, 30); this.eyeBeam = { owner: a, on: false, roar, sfx: act.sfx };
+      a.beamTarget = mid.clone().addScaledVector(dir, 30); this.eyeBeam = { owner: a, on: false, roar, bolt: !!a.def.lightning, sfx: act.sfx };
       if (roar) { // embers gathering at the mouth
         for (let i = 0; i < 6; i++) { const p = t3.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).normalize().multiplyScalar(0.5 + Math.random() * 0.7).add(mid); this.fx.fire.emit(p, t4.subVectors(mid, p).multiplyScalar(5), 0.18, this.cFire0, this.cFire1); }
         if (this.fx.lightT <= 0.05) { this.fx.light.position.copy(mid); this.fx.light.color.setHex(0xff6a20); this.fx.light.intensity = 60 + 300 * a.eyeGlow; this.fx.lightT = 0.06; this.fx.lightDur = 0.06; }
@@ -1570,7 +1572,7 @@ export class Combat {
     }
     if (hv) { if (act.hitHero && act.hitHero !== hv) act.hitT = 0; act.hitHero = hv; b = hv; }
     const end = mid.clone().addScaledVector(dir, len), imp = hit === 'enemy' ? cb.clone() : end;
-    a.beamTarget = end; this.eyeBeam = { owner: a, on: true, end, imp, dir, len, t: act.onT, hit, roar, sfx: act.sfx };
+    a.beamTarget = end; this.eyeBeam = { owner: a, on: true, end, imp, dir, len, t: act.onT, hit, roar, bolt: !!a.def.lightning, sfx: act.sfx };
     if (a.state === 'fly') a.vel.addScaledVector(dir, -5 * dt); // recoil
     if (hit === 'enemy') {
       act.hitT += dt; const k = Math.min(1, act.hitT / 1.0), m = b.def.mass;
@@ -1584,7 +1586,7 @@ export class Combat {
         if (act.hitT > 0.4) { b.vel.copy(dir).multiplyScalar((45 + 70 * k) / m); this.startRagdoll(b, 7 + 6 * k); }
       } else b.vel.addScaledVector(dir, 110 * dt / m); // keep driving the tumbling body
       if (roar) for (let i = 0; i < 14; i++) this.fx.fire.emit(t3.copy(imp).addScaledVector(dir, -0.6), t1.set((Math.random() - .5) * 24, (Math.random() - .2) * 18, (Math.random() - .5) * 24).addScaledVector(dir, -6), 0.25 + Math.random() * 0.3, this.cFire0, this.cFire1);
-      else for (let i = 0; i < 8; i++) this.fx.spark.emit(imp, t1.set((Math.random() - .5) * 18, (Math.random() - .3) * 18, (Math.random() - .5) * 18), 0.2 + Math.random() * 0.25, this.cGold0, this.cGold1);
+      else for (let i = 0; i < 8; i++) this.fx.spark.emit(imp, t1.set((Math.random() - .5) * 18, (Math.random() - .3) * 18, (Math.random() - .5) * 18), 0.2 + Math.random() * 0.25, a.def.lightning ? this.cRed0 : this.cGold0, a.def.lightning ? this.cRed1 : this.cGold1);
       if (isP) this.shakeNear(imp, 0.04);
     } else if (hit) { // scorching the wall / ground: sparks or fire splash, heat shimmer, scorch marks
       const n = hit === 'ground' ? V(0, 1, 0) : (this.wallHit(end.clone().addScaledVector(dir, 0.6), 0.1)?.normal || dir.clone().negate());
@@ -1595,7 +1597,7 @@ export class Combat {
       for (let i = 0; i < 2; i++) this.fx.dust.emit(t3.copy(end).addScaledVector(n, 0.4), t1.set((Math.random() - .5) * 1.5, 2 + Math.random() * 2.5, (Math.random() - .5) * 1.5), 0.6 + Math.random() * 0.5, this.cHeat0 || (this.cHeat0 = new THREE.Color(1.1, 1.05, 0.95)), this.cHeat1 || (this.cHeat1 = new THREE.Color(0.5, 0.48, 0.45)));
       if ((act.scorchT = (act.scorchT || 0) - dt) <= 0) { act.scorchT = 0.22; this.fx.impact(end, n, roar ? 0.55 : 0.3, true); }
     }
-    if (this.fx.lightT <= 0.05) { this.fx.light.position.copy(roar ? mid.clone().lerp(end, 0.3) : end); this.fx.light.color.setHex(roar ? 0xff6a20 : 0xfff0c8); this.fx.light.intensity = roar ? 420 : 260; this.fx.lightT = 0.06; this.fx.lightDur = 0.06; }
+    if (this.fx.lightT <= 0.05) { this.fx.light.position.copy(roar ? mid.clone().lerp(end, 0.3) : end); this.fx.light.color.setHex(roar ? 0xff6a20 : a.def.lightning ? 0xff2a20 : 0xfff0c8); this.fx.light.intensity = roar ? 420 : 260; this.fx.lightT = 0.06; this.fx.lightDur = 0.06; }
     const release = (isP ? !(inp && inp.blast) : true) && act.onT >= C.min;
     if (release || act.onT >= C.max) this.endEyeBeam(a, act.hitHero || b, act, dir, imp);
   }
@@ -1616,10 +1618,16 @@ export class Combat {
   updateEyeBeam(dt) {
     const eb = this.eyeBeam, on = eb && eb.on && eb.owner.action?.beam;
     if (eb && !eb.owner.action?.beam) { eb.owner.eyeGlow = 0; eb.owner.beamTarget = null; eb.sfx?.stop(); this.eyeBeam = null; }
-    for (const m of this.eyeMeshes) m.c.visible = m.w.visible = !!on && !eb.roar;
+    for (const m of this.eyeMeshes) m.c.visible = m.w.visible = !!on && !eb.roar && !eb.bolt;
+    if (!(on && eb.bolt)) this.boltBeam.hide();
     for (const m of this.roarCones) m.visible = !!on && eb.roar;
     if (!on) return;
     if (eb.roar) return this.updateRoarCone(eb);
+    if (eb.bolt) { // Black Feud: red lightning from both palms to the beam end (same beam as Centurion's, different look)
+      const o = eb.owner; this.boltBeam.update([this.handPos(o, t1.clone()), this.fistL(o, t2.clone())], eb.end, this.cam?.cam?.position || t3.set(0, 50, 0), Math.min(1, eb.t / 0.06));
+      if (Math.random() < 0.8) this.fx.spark.emit(t2.copy(this.beamOrigin(o, t3)).lerp(eb.end, Math.random()), t4.set((Math.random() - .5) * 3, (Math.random() - .5) * 3, (Math.random() - .5) * 3), 0.25, this.cRed0, this.cRed1);
+      return;
+    }
     const eyes = eb.owner.eyePositions?.(this._eyes) || [this.eyeMid(eb.owner, this._eyes[0]), this._eyes[0].clone()];
     const fl = 0.85 + 0.15 * Math.sin(this.t * 60) + 0.1 * Math.random(), grow = Math.min(1, eb.t / 0.06);
     for (let i = 0; i < 2; i++) {
