@@ -1369,13 +1369,13 @@ export class Hero {
     // combat movement overrides: tackle dash / carrying a grabbed enemy, punch lunge
     const act = this.action;
     const holding = act && act.type === 'tackle' && act.mode && act.mode !== 'drive';
-    if (holding && !stun && bf) { // Black Feud: the hold is on his feet (no hover)
+    if (holding && !stun && (bf || this.groundOnly)) { // Black Feud: the hold is on his feet (no hover)
       const k = Math.exp(-dt * 7); this.vel.x *= k; this.vel.z *= k;
     } else if (holding && !stun) { // choke hold: hover in place (a little lift so the victim dangles clear of the ground)
       if (this.state !== 'fly') this.state = 'fly';
       this.vel.multiplyScalar(Math.exp(-dt * 7));
       const fl = city.heightAt(this.pos.x, this.pos.z, 0.5); if (this.pos.y < fl + 1.0) this.vel.y = Math.max(this.vel.y, (fl + 1.0 - this.pos.y) * 4);
-    } else if (bf && act && act.type === 'tackle' && !act.ram && !act.pending && !(act.telegraph > 0) && !stun) {
+    } else if ((bf || this.groundOnly) && act && act.type === 'tackle' && !act.ram && !act.pending && !(act.telegraph > 0) && !stun) {
       // Black Feud: the grab lunge and the neck-carry drive are runs along the ground (no flight)
       const pg = this.isPlayer === true && !this.grabbing, spd = this.grabbing ? act.carrySpeed : d.tackleSpeed * (pg ? PLAYER_GRAB.speed : 1);
       const src = this.grabbing ? act.carryDir : this.aim; _v.set(src.x, 0, src.z); if (_v.lengthSq() < 1e-6) _v.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)); _v.normalize().multiplyScalar(spd);

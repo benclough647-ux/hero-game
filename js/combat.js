@@ -406,7 +406,7 @@ export class Combat {
     if (!this.canAct(h) || (h.cd[move] ?? 0) > 0) return false;
     if (move === 'blast' && (h.def.villain || (this.player && h !== this.player && !this.isBeamAlly(h)))) return false; // beams: player, or Tiger / Centurion as ally (never villains / Thrug)
     h.aim.copy(aim).normalize();
-    if (move === 'tackle' && h.def.noFly) { h.aim.y = 0; if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); } // Black Feud: the grab lunge runs along the ground
+    if (move === 'tackle' && (h.def.noFly || h.groundOnly)) { h.aim.y = 0; if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); } // Black Feud: the grab lunge runs along the ground
     h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
     h.cd[move] = MOVES[move].cd;
     if (move === 'blast' && (h.def.style === 'clean' || h.def.style === 'fire' || h.def.lightning)) { Object.assign(h.action, { beam: true, dur: 99, onT: 0, hitT: 0, dmgAcc: 0 }); h.cd.blast = 0; }
@@ -949,7 +949,7 @@ export class Combat {
         // rocket forward carrying the victim: the existing carry / building-smash system takes over
         const dir = isP ? this.camFwd.clone() : this.aiDriveDir(a);
         if (dir.y < -0.3) dir.y = -0.3;
-        if (a.def.noFly) { dir.y = 0; if (dir.lengthSq() < 1e-6) dir.copy(F); } // Black Feud: run them along the ground by the neck
+        if (a.def.noFly || a.groundOnly) { dir.y = 0; if (dir.lengthSq() < 1e-6) dir.copy(F); } // Black Feud: run them along the ground by the neck
         dir.normalize();
         act.mode = 'drive'; act.carryDir = dir; a.aim.copy(dir); act.carrySpeed = a.mv.tackleSpeed * 1.25; act.grabT = 0;
         if (a.isPlayer) { a.impactBoom?.(dir); this.stats.hits.push({ t: this.t, kind: 'driveBoom', amount: 0, attacker: a.key }); } // your tackle out of the grab: sonic / flame boom (Ben t100u; villains' drives stay as they were)
@@ -1841,6 +1841,7 @@ export class Combat {
   aiInput(dt, ai, player) {
     if (ai.def.swat) return this.swatInput(dt, ai, player);
     const B = this.brainOf(ai); B.t += dt;
+    const gf = ai.groundOnly = !!(this.player?.def?.noFly && ai !== this.player && ai !== this.ally && this.enemies.includes(ai)); // while the PLAYER is Black Feud (no flight) every enemy fights on the ground: it sprints (run_sprint) to chase / reposition
     const inp = { moveX: 0, moveY: 0, jump: false, jumpPressed: false, jumpReleased: false, boost: 0, descend: 0, cancelPressed: false };
     B.legCd -= dt;
     // roles: one villain leads (rushes), the other supports (circles wide); swap every few seconds or when one is down
@@ -1873,7 +1874,8 @@ export class Combat {
     }
     // flight decisions: follow the player into the air, land when they land
     const playerAir = player.state !== 'ground' || player.pos.y > 4;
-    if (playerAir || fd > 70 || (this.city.heightAt(ai.pos.x + flat.x * 8, ai.pos.z + flat.z * 8) > ai.pos.y + 1 && fd > 12)) B.flyHold = 2.5; else B.flyHold -= dt;
+    if (gf) B.flyHold = 0; // Black Feud is the player: enemies stay on the ground (the descend line below lands any that are still up)
+    else if (playerAir || fd > 70 || (this.city.heightAt(ai.pos.x + flat.x * 8, ai.pos.z + flat.z * 8) > ai.pos.y + 1 && fd > 12)) B.flyHold = 2.5; else B.flyHold -= dt;
     if (B.flyHold > 0 && ai.state === 'ground' && !ai.action) ai.forceFly();
     if (B.flyHold <= 0 && ai.state === 'fly') { inp.descend = 1; }
     // keep fighting distance: the lead approaches / rushes, the support circles wider on its own side
@@ -1896,7 +1898,7 @@ export class Combat {
       const g = goal.sub(me); const gl = g.length(); c.forward.copy(gl > 1e-3 ? g.divideScalar(gl) : dir);
       fwd = clamp(gl / 6, 0, 1); inp.boost = (flee ? d : gl) > 90 ? 1 : 0; // (the intercept point runs far ahead: boost on the real gap)
       if (B.flyHold <= 0) { inp.descend = 1; fwd *= 0.5; }
-    } else { if (flee) { const cf = t2.set(chase.x - me.x, 0, chase.z - me.z); if (cf.lengthSq() > 1e-4) c.forward.copy(cf.normalize()); else c.forward.copy(flat); } else c.forward.copy(flat); inp.boost = d > 30 ? 1 : 0; if (!ai.superSprint && fd > 60 && !ai.action && Math.random() < dt * 0.8) inp.superPressed = true; } // villains super-sprint too
+    } else { if (flee) { const cf = t2.set(chase.x - me.x, 0, chase.z - me.z); if (cf.lengthSq() > 1e-4) c.forward.copy(cf.normalize()); else c.forward.copy(flat); } else c.forward.copy(flat); inp.boost = (gf ? d > 7 : d > 30) ? 1 : 0; if (!gf && !ai.superSprint && fd > 60 && !ai.action && Math.random() < dt * 0.8) inp.superPressed = true; } // villains super-sprint too
     inp.moveY = fwd; inp.moveX = side;
     // dodge when the player attacks nearby
     const pa = player.action;
