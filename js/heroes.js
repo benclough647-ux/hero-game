@@ -280,6 +280,7 @@ function collectMohawks(root) {
     n.userData.baseScale = n.scale.clone();
     n.traverse(o => {
       if (!o.isMesh) return;
+      if ([].concat(o.material).some(m => m && (m.transparent || m.alphaTest > 0))) o.castShadow = false; // fire cards (alpha-blended or alpha-tested): no card-shaped shadows
       const list = Array.isArray(o.material) ? o.material : [o.material];
       for (const m of list) if (m && !mats.includes(m)) { m.userData.baseEmissive = m.emissiveIntensity || 3; mats.push(m); }
     });
