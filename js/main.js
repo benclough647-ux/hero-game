@@ -727,7 +727,7 @@ function ensureTigerFoe() {
   const src = modelCache?.tiger?.skinned; if (!src) return null; // no rigged Tiger GLB (primitive fallback): no enemy Tiger
   const e = new Hero('tiger', scene, fx);
   if (!e.adoptModels({ skinned: cloneSkinnedGltf(src) })) { e.disposeInstance(); return null; }
-  e.def = { ...e.def, villain: true, hp: 700, grabSpeed: HERO_DEFS.villainC.grabSpeed }; e.hp = e.maxHp = 700; // after adoptModels, so his beam rig / fire jets are the normal Tiger's
+  e.def = { ...e.def, villain: true, hp: 2500, grabSpeed: HERO_DEFS.villainC.grabSpeed }; e.hp = e.maxHp = 2500; // after adoptModels, so his beam rig / fire jets are the normal Tiger's
   e.setQuality?.(quality.preset); noShadows(e.rig.root);
   e._tigerFoe = true; e._slot = 2; e.label = 'TIGER (ENEMY)';
   e.isPlayer = false; e.playable = false; e.parked = true; e.setVisible(false);
