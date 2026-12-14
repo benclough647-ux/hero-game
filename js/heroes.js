@@ -169,7 +169,8 @@ function centurionModel() {
 export const HERO_DEFS = {
   tiger: { name: 'TEMPER TIGER', height: 2.13, build: tigerModel, run: 15, sprint: 26, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 3, tackleSpeed: 210, mass: 1.3,
     capeColor: 0xb01010, style: 'fire' },
-  centurion: { name: 'CENTURION', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0 },
+  centurion: { name: 'CENTURION', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0,
+    clavLift: 0 }, // shoulder layer: corr_* morph targets in cent_skinned.glb are always driven; clavLift = optional clavicle lift (0 = off, try 0.3)
   // the two villains (computer-controlled only, never playable): Centurion's rig + moves, no beams / roar / specials,
   // 700 HP each, flying in Ben's reference pose (chest leading, body ~46 deg from vertical, arms swept back)
   villainA: { name: 'VILLAIN A', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0,
@@ -594,6 +595,25 @@ const _jc = [[3.2, 1.5, 0.3], [2.0, 0.25, 0.03], [3.6, 3.0, 2.2], [1.6, 2.4, 4.2
 const _fq = new THREE.Quaternion();
 // finger bones added by tools/rig/fingers.py: index/middle/ring/pinky/thumb 1-2 per hand + palm_L/R marker empties.
 // Axes are derived per bone from the palm marker so the layer doesn't depend on Blender bone roll.
+const _sq1 = new THREE.Quaternion(), _sq2 = new THREE.Quaternion(), _sq3 = new THREE.Quaternion(), _sq4 = new THREE.Quaternion(), _sqI = new THREE.Quaternion(), _sv1 = new THREE.Vector3(), _sv2 = new THREE.Vector3();
+// shoulder layer setup (called at load, bones in the bind pose): corrective morph indices + rest directions for the clavicle lift
+function buildShoulderLayer(B, lod0, root, def) {
+  const uc = B('upper_chest'), arm = B('hips') && B('hips').parent; if (!uc || !arm) return null;
+  const meshes = lod0.filter(m => m.morphTargetDictionary && ['up', 'fwd', 'side'].every(n => ('corr_' + n + '_L') in m.morphTargetDictionary && ('corr_' + n + '_R') in m.morphTargetDictionary));
+  const lift = def.clavLift || 0; if (!meshes.length && !lift) return null;
+  root.updateMatrixWorld(true);
+  const armQ = arm.getWorldQuaternion(new THREE.Quaternion()), armInv = armQ.clone().invert();
+  const S = { uc, arm, meshes, lift, ucRel: armInv.clone().multiply(uc.getWorldQuaternion(new THREE.Quaternion())), sides: {} };
+  for (const sd of ['L', 'R']) {
+    const ua = B('upper_arm.' + sd), fa = B('forearm.' + sd), sh = B('shoulder.' + sd), hand = B('hand.' + sd); if (!ua || !fa || !sh || !hand) return null;
+    const restUA = new THREE.Vector3(0, 1, 0).applyQuaternion(ua.getWorldQuaternion(new THREE.Quaternion())).applyQuaternion(armInv).normalize();
+    S.sides[sd] = { ua, fa, sh, chain: [ua, fa, hand], dirs: [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], restUA,
+      idx: meshes.length ? ['up', 'fwd', 'side'].map(n => meshes[0].morphTargetDictionary['corr_' + n + '_' + sd]) : null };
+  }
+  // every LOD0 mesh carrying the morphs must use the same indices (only cent_body does)
+  S.meshes = meshes.filter(m => ['L', 'R'].every(sd => ['up', 'fwd', 'side'].every((n, j) => m.morphTargetDictionary['corr_' + n + '_' + sd] === S.sides[sd].idx[j])));
+  return S;
+}
 function buildHands(B, scene, A, k) {
   const sides = {}; let v2 = false;
   for (const sd of ['L', 'R']) {
@@ -847,6 +867,7 @@ export class Hero {
     }
     this.anim.hand = buildHands(B, scene, this.anim, k);
     if (this.jetSrc && this.anim.hand) { this.jetSrc[0][0] = this.anim.hand.sides.R.jet; this.jetSrc[1][0] = this.anim.hand.sides.L.jet; }
+    this.anim.shoulder = buildShoulderLayer(B, lod0, root, this.def); // corrective shoulder morphs (+ optional clavicle lift); null when the GLB has none
     mixer.update(0); this.anim.rag = buildRagdoll(B, root, clips);
     const BM = this.def.villain ? null : BEAM_MOVES[this.def.style]; // villains have no beams
     if (BM && B('head')) {
@@ -954,6 +975,7 @@ export class Hero {
       bone.quaternion.premultiply(_q2.clone().invert().multiply(qw).multiply(_q2));
     }
     if (!rd && this.lungeW > 0.01) this.supermanPose(this.lungeW);
+    if (A.shoulder) this.shoulderLayer(A.shoulder);
     if (A.hand) this.handLayer(dt, rd, act, tgt, sum);
     if (!rd && this.state === 'fly' && !(act && (act.type === 'punch' || act.type === 'tackle' || act.type === 'leggrab' || act.type === 'tornado' && act.punched)))
       this.applyFlyPoseHook();
@@ -981,6 +1003,37 @@ export class Hero {
     for (const [sd, k] of [['L', -1], ['R', 1]]) {
       const leg = _c3.copy(back).addScaledVector(Rt, 0.04 * k).addScaledVector(U, -0.12);
       this.aimBone(B('thigh.' + sd), leg, w); this.aimBone(B('shin.' + sd), _c4.copy(back).addScaledVector(U, -0.05 + (k < 0 ? 0.12 : 0)), w);
+    }
+  }
+  // shoulder layer (after the clips, choke and arm aims, before the fingers). (a) optional clavicle lift: the shoulder bone
+  // takes clavLift of the upper arm's swing above its rest direction (scaled by how far it is raised), and the arm chain is
+  // re-aimed so the upper arm / forearm / hand keep the directions the clip and aims gave them. (b) corrective morph targets
+  // corr_{up,fwd,side}_{L,R}: influences from the upper-arm direction in the upper_chest frame, rest-aligned to the armature
+  // node (hips.parent), which keeps Blender's Z-up axes: +Z up, -Y forward, +X = character's left. Same formulas as
+  // tools/poselib.py (rhythm / drivers) used to fit them.
+  shoulderLayer(S) {
+    const ss = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+    this.rig.root.updateMatrixWorld(true);
+    S.arm.getWorldQuaternion(_sq1); // armature frame
+    if (S.lift > 0) for (const sd of ['L', 'R']) {
+      const E = S.sides[sd];
+      E.ua.getWorldQuaternion(_sq2); const cur = _sv1.set(0, 1, 0).applyQuaternion(_sq2); // upper-arm axis (world)
+      const curA = _sv2.copy(cur).applyQuaternion(_sq3.copy(_sq1).invert());                // ... in the armature frame
+      const up = curA.z - E.restUA.z; if (up <= 0) continue;
+      for (const [k, b] of E.chain.entries()) { b.getWorldQuaternion(_sq2); E.dirs[k].set(0, 1, 0).applyQuaternion(_sq2); }
+      _sq4.setFromUnitVectors(E.restUA, curA.normalize()); _sq4.slerp(_sqI, 1 - S.lift * Math.min(1, up / 1.2)); // part of the swing
+      _sq4.premultiply(_sq1).multiply(_sq3.copy(_sq1).invert());                              // armature -> world rotation
+      E.sh.getWorldQuaternion(_sq2); _sq2.premultiply(_sq4); E.sh.parent.getWorldQuaternion(_sq3); E.sh.quaternion.copy(_sq3.invert().multiply(_sq2)); E.sh.updateMatrixWorld(true);
+      for (const [k, b] of E.chain.entries()) this.aimBone(b, E.dirs[k], 1);
+    }
+    if (!S.meshes.length) return;
+    S.uc.getWorldQuaternion(_sq2); _sq2.invert().premultiply(S.ucRel);                       // world -> rest-aligned chest frame
+    for (const sd of ['L', 'R']) {
+      const E = S.sides[sd];
+      const d = E.ua.getWorldPosition(_sv1); d.subVectors(E.fa.getWorldPosition(_sv2), d).applyQuaternion(_sq2).normalize();
+      const up = d.z, fwd = -d.y, out = d.x * (sd === 'L' ? 1 : -1);
+      const su = ss(0.15, 0.95, up), sf = ss(0.3, 0.95, fwd) * (1 - su), sl = ss(-0.35, 0, up) * ss(0.5, 0.95, out) * (1 - su);
+      for (const m of S.meshes) { const I = m.morphTargetInfluences, x = E.idx; I[x[0]] = su; I[x[1]] = sf; I[x[2]] = sl; }
     }
   }
   // finger layer (after the clips, choke and arm aim): blends hand presets by state.
