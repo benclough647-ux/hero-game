@@ -26,7 +26,7 @@ export const LOCKSW = { dead: 0.3, flick: 0.72, cd: 0.35, ease: 0.6 };
 // flying ram (Ben): fly into a villain at full flight speed (>= minSpeed) without pressing grab: impact boom, and they're
 // carried ahead of your chest along your flight (no hand grip) until you slow down (< stopK x the impact speed), turn
 // more than ~turnDeg away, hit something (wall smash) or maxT runs out; then they're flung on along the carry
-export const RAM = { minSpeed: 80, aheadDot: 0.5, closeSpeed: 40, r: 2.4, stopK: 0.45, turnDot: 0.64, maxT: 1.5, minT: 0.1,
+export const RAM = { minSpeed: 80, aheadDot: 0.5, closeSpeed: 40, r: 2.4, stopK: 0.45, turnDot: 0.64, maxT: 5, minT: 0.1, // Ben t278u: ram carry lasts up to 5 s and no longer ends on a turn / stop
   // lock-on flight: home toward the locked target while approaching (flyAccel alone cannot turn at 300–700 m/s),
   // and a slightly larger swept catch so a top-speed pass cannot tunnel through. No assist when flying away or sideways.
   lockR: 4.4, lockTurn: 32, lockLead: 0.45, lockCloseTurn: 100 };
@@ -729,10 +729,10 @@ export class Combat {
     if (act.type === 'tackle' && act.ram) { // flying ram carry (see RAM): steer it yourself; ends on a stop / sharp turn / timeout
       if (!a.grabbing) { a.action = null; return; }
       act.grabT += dt; const sp = a.vel.length(); if (sp > 1) act.carryDir.copy(a.vel).divideScalar(sp);
-      const turned = act.carryDir.dot(act.ramDir0) < RAM.turnDot;
-      const wall = sp < act.ramSpeed * RAM.stopK && (this.wallHit(a.pos.clone().addScaledVector(act.ramDir0, 1.4).setY(a.pos.y + 0.9), 0.9) || this.wallHit(a.grabbing.pos.clone().addScaledVector(act.ramDir0, 1.2).setY(a.grabbing.pos.y + 0.9), 0.9));
+      const cd = act.carryDir; // Ben t278u: wall checks along the current carry direction (you can steer now)
+      const wall = sp < act.ramSpeed * RAM.stopK && (this.wallHit(a.pos.clone().addScaledVector(cd, 1.4).setY(a.pos.y + 0.9), 0.9) || this.wallHit(a.grabbing.pos.clone().addScaledVector(cd, 1.2).setY(a.grabbing.pos.y + 0.9), 0.9));
       if (wall) { this.smash(a, a.grabbing, wall.normal, wall.point.setY(a.grabbing.pos.y + 1), act.ramSpeed); return; } // carried into a building: wall smash
-      if (act.grabT > RAM.minT && (sp < act.ramSpeed * RAM.stopK || turned || a.state !== 'fly')) this.ramRelease(a, turned ? 'turn' : 'stop');
+      if (act.grabT > RAM.minT && a.state !== 'fly') this.ramRelease(a, 'stop'); // (leaving flight, e.g. B, still lets go; a turn or a stop no longer does)
       else if (act.grabT > RAM.maxT) this.ramRelease(a, 'time');
       return;
     }
@@ -759,14 +759,16 @@ export class Combat {
       }
       if (a.grabbing) {
         act.grabT = (act.grabT || 0) + dt;
+        const pDrive = a === this.player && act.mode === 'drive'; // Ben t278u: your drive out of the hold is steerable, up to 5 s
+        if (pDrive) { const vs = a.vel.length(); if (vs > 3) act.carryDir.copy(a.vel).divideScalar(vs); }
         // attacker hit a wall first (lost most of its speed)
-        if (act.grabT > 0.12 && a.vel.length() < act.carrySpeed * 0.35) {
+        if (act.grabT > 0.12 && a.vel.length() < act.carrySpeed * 0.35 && (!pDrive || this.wallHit(a.grabbing.pos.clone().addScaledVector(act.carryDir, 1.2), 0.6))) {
           const victim = a.grabbing; const w = this.wallHit(victim.pos.clone().addScaledVector(act.carryDir, 1.2), 0.6);
           const n = w ? w.normal : act.carryDir.clone().negate().setY(0).normalize();
           this.smash(a, victim, n, w ? w.point.setY(victim.pos.y + 1) : this.chest(victim, V()), act.carrySpeed);
           return;
         }
-        if (act.grabT > (a.def.carryT || 1.2)) { // no building in the way: hurl them forward
+        if (act.grabT > (pDrive ? 5 : (a.def.carryT || 1.2))) { // no building in the way: hurl them forward (player drive: 5 s, Ben t278u)
           const v = a.grabbing; this.releaseGrab(a);
           this.damage(v, 3 + 0.06 * act.carrySpeed, a, 'throw', { speed: act.carrySpeed });
           v.vel.copy(act.carryDir).multiplyScalar(act.carrySpeed * 0.9); v.vel.y += 6; this.startRagdoll(v, 10);

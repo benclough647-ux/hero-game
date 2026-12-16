@@ -184,7 +184,7 @@ export const HERO_DEFS = {
   // one knee slightly bent). Gideon is authoring the exact pose in /workspace/gideon/villain3_pose/. Until a
   // fly_villainC (or flyClip) clip / flyBones map is dropped in, this falls back to Villain A's fly_hover / fly_fast
   // and the 'spread' hand pose. Used whether C is an enemy, a playable hero, or an ally.
-  villainC: { name: 'THRUG', height: 2.13, build: centurionModel, run: 16, sprint: 34, fly: 135, flyBoost: 480, flyAccel: 3.5, turn: 6, style: 'clean', tackleSpeed: 240, mass: 1.3,
+  villainC: { name: 'THRUG', height: 2.13, build: centurionModel, run: 16, sprint: 42.5, fly: 168.75, flyBoost: 600, flyAccel: 3.5, turn: 6, style: 'clean', tackleSpeed: 240, mass: 1.3,
     villain: true, hp: 3000, punchPower: 1.5, flyPitch: 1.48, flyHand: 'villainC', thumbTuck: [0.5, 0.3, 0, 0], // flyPitch 1.48: face-down, level
     color: '#d02030', scaleRig: true, tornado: true, flightBoomScale: 1.65, tornadoBoomScale: 2.2, grabSpeed: 3,
     flyPose: 'villainC', flyClip: 'fly_villain3_armsdown', flyClipCruiseOnly: true, flyBones: null,
@@ -1360,7 +1360,8 @@ export class Hero {
     const d = this.mv, fire = d.style === 'fire', bf = !!d.noFly; this.t += dt;
     if (bf && this.state === 'fly') { this.state = 'air'; this.fromJump = false; } // Black Feud: anything that would put him in flight (counter, recover, respawn) just leaves him airborne
     const stun = this.knockT > 0; if (stun) { this.knockT -= dt; inp = NO_INP; }
-    else if ((this.grabbing && !this.action?.ram) || this.action?.type === 'counter') inp = NO_INP; // counter: scripted; choke hold / drive: the stick and B pick grab options instead (combat.chokeStep)
+    else if (this.action?.type === 'counter' || (this.grabbing && !this.action?.ram && !(this.isPlayer && this.action?.type === 'tackle' && this.action.mode === 'drive'))) inp = NO_INP; // counter: scripted; choke hold / drive: the stick and B pick grab options instead (combat.chokeStep). Ben t278u: your drive out of the hold keeps the stick
+    else if (this.isPlayer && this.grabbing && this.action?.mode === 'drive' && !this.action.ram) inp = { ...inp, cancelPressed: false }; // (B did nothing during the drive before) // counter: scripted; choke hold / drive: the stick and B pick grab options instead (combat.chokeStep)
     const fwd = cam.flatForward, right = cam.right;
     const wish = V().addScaledVector(fwd, inp.moveY).addScaledVector(right, inp.moveX);
     const prevYaw = this.yaw;
@@ -1429,6 +1430,7 @@ export class Hero {
       if (this.state !== 'fly') this.state = 'fly';
       this.vel.multiplyScalar(Math.exp(-dt * 7));
       const fl = city.heightAt(this.pos.x, this.pos.z, 0.5); if (this.pos.y < fl + 1.0) this.vel.y = Math.max(this.vel.y, (fl + 1.0 - this.pos.y) * 4);
+    } else if (this.isPlayer && this.grabbing && act && act.mode === 'drive') { /* Ben t278u: your drive out of the hold: steer it yourself with the stick */
     } else if ((bf || this.groundOnly) && act && act.type === 'tackle' && !act.ram && !act.pending && !(act.telegraph > 0) && !stun) {
       // Black Feud: the grab lunge and the neck-carry drive are runs along the ground (no flight)
       const pg = this.isPlayer === true && !this.grabbing, spd = this.grabbing ? act.carrySpeed : d.tackleSpeed * (pg ? PLAYER_GRAB.speed : 1);
