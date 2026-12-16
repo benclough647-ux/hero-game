@@ -127,16 +127,16 @@ export const LEG = { cd: 10, range: 4.2, passRange: 6.5, passSpeed: 25, chance: 
   spinout: { dur: 0.8, hitAt: 0.42, dmg: 30, speed: 140, up: 0.25, rate: 22 } };
 const mom = (speed, h) => speed * (0.6 + 0.4 * (h?.def?.mass ?? 1)); // impact momentum (heavier heroes hit the scenery harder)
 
-// screen-facing lock-on reticle: spinning outer brackets + inward chevrons, drawn on top of everything
+// screen-facing lock-on marker: one small downward-pointing triangle floating just above the locked enemy's head, drawn on top of everything
 function makeReticle() {
   const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.6, 0.45, 0.25), transparent: true, opacity: 0.95, depthTest: false, depthWrite: false, fog: false, side: THREE.DoubleSide });
-  const g = new THREE.Group(), spin = new THREE.Group(), chev = new THREE.Group();
-  for (let i = 0; i < 4; i++) spin.add(new THREE.Mesh(new THREE.RingGeometry(0.88, 1.0, 24, 1, i * Math.PI / 2 + 0.22, Math.PI / 2 - 0.44), mat));
-  const tri = new THREE.Shape(); tri.moveTo(0, 0.55); tri.lineTo(-0.16, 0.8); tri.lineTo(0.16, 0.8); tri.closePath();
-  const tg = new THREE.ShapeGeometry(tri);
-  for (let i = 0; i < 4; i++) { const m = new THREE.Mesh(tg, mat); m.rotation.z = i * Math.PI / 2; chev.add(m); }
-  const dot = new THREE.Mesh(new THREE.CircleGeometry(0.07, 16), mat);
-  g.add(spin, chev, dot); g.userData = { spin, chev, mat };
+  const tri = new THREE.Shape(); tri.moveTo(0, 0); tri.lineTo(-0.28, 0.47); tri.lineTo(0.28, 0.47); tri.closePath(); // tip at the origin, pointing down
+  const m = new THREE.Mesh(new THREE.ShapeGeometry(tri), mat), g = new THREE.Group();
+  m.position.y = 0.14; // small gap between the tip and the top of the head
+  const edge = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(-0.28, 0.47, 0), new THREE.Vector3(0.28, 0.47, 0)]),
+    new THREE.LineBasicMaterial({ color: new THREE.Color(0.25, 0.03, 0.02), transparent: true, opacity: 0.9, depthTest: false, depthWrite: false, fog: false })); // dark outline so it reads against bright sky
+  edge.position.y = 0.14;
+  g.add(m, edge); g.userData = { mat, edgeMat: edge.material };
   g.traverse(o => { o.renderOrder = 999; o.frustumCulled = false; });
   g.visible = false; return g;
 }
@@ -395,12 +395,12 @@ export class Combat {
     r.visible = this.lockOn && !!E && E.visibleFlag !== false;
     if (!r.visible) return;
     this.lockPop = Math.max(0, this.lockPop - dt * 4);
-    this.chest(E, r.position); r.quaternion.copy(cam.quaternion);
+    r.position.copy(E.pos); r.position.y = E.pos.y + (E.def.height ?? 1.83); r.quaternion.copy(cam.quaternion); // at the top of the head (uses the character's height)
     const d = r.position.distanceTo(cam.position);
-    const k = d * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2) * 0.12 * (1 + 1.6 * this.lockPop * this.lockPop);
+    const k = d * Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2) * 0.12 * (1 + 0.6 * this.lockPop * this.lockPop); // ~1/3 the old marker's size, roughly constant on screen
     r.scale.setScalar(Math.max(k, 0.9));
-    const u = r.userData; u.spin.rotation.z += dt * 1.6; u.chev.scale.setScalar(1 + 0.08 * Math.sin(this.t * 7));
-    u.mat.opacity = (this.lockLostT > 0 ? 0.45 + 0.4 * Math.abs(Math.sin(this.t * 12)) : 0.95);
+    const u = r.userData, op = this.lockLostT > 0 ? 0.45 + 0.4 * Math.abs(Math.sin(this.t * 12)) : 0.95;
+    u.mat.opacity = op; u.edgeMat.opacity = op * 0.95;
   }
   lockTarget() { return this.lockOn && this.lockTgt && !this.lockTgt.ko ? this.lockTgt : null; }
 
