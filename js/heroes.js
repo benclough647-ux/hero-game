@@ -939,7 +939,7 @@ export class Hero {
         over = act.type; overW = 1;
         if (act.type === 'punch') drive('punch', (act.pending || act.telegraph > 0) ? 0.04 : (act.swingT !== undefined && this.isPlayer !== true ? act.swingT : act.t) * 1.6);       // fist lands ~0.16 s (game hit window); villains hold a wind-up during the 1.2 s telegraph
         else if (act.type === 'blast') drive('blast', act.t);           // hand up by ~0.12 s, blast fires at 0.14 s
-        else if (act.type === 'tackle') { if (act.pending || act.telegraph > 0) { drive('tackle', 0.02); acts.tackle.timeScale = 0; } else { if (act.t < dt * 1.5) acts.tackle.time = 0; acts.tackle.timeScale = this.isPlayer === true ? 1.8 : 1; } } // player: snappier reach
+        else if (act.type === 'tackle') { if (act.pending || act.telegraph > 0) { drive('tackle', 0.02); acts.tackle.timeScale = 0; } else { if (act.t < dt * 1.5) acts.tackle.time = 0; acts.tackle.timeScale = this.isPlayer === true ? 1.8 : (this.key === 'villainC' && !this.playable && !this.isPlayer ? 2 : 1); } } // player: snappier reach; enemy Thrug tackle clip 2x (Ben t283u)
       } else if (this.knockT > 0 && has('hit')) { over = 'hit'; overW = 1; drive('hit', (0.45 - this.knockT) / 0.45 * acts.hit.getClip().duration); }
       if (over) { for (const n in tgt) tgt[n] *= 1 - overW; tgt[over] = overW; }
     }

@@ -81,6 +81,10 @@ export const C_ENEMY_DMG = { mul: 2 };
 // Enemy Thrug only: punch-type launches (normal / lunge punch, backhand, tornado)
 // get 1.5x knockback. Playable and ally Thrug keep their existing punchPower knockback.
 export const C_ENEMY_KB = { mul: 1.5 };
+// Enemy Thrug only (Ben t283u): attacks 2x as fast. 1/mul on his attack decision interval, attack cooldowns and telegraph /
+// warning time; mul on how fast his punch / grab / tackle actions and tornado gale play out. Damage and knockback unchanged.
+// His choke-hold actions keep their existing 3x grabSpeed (not stacked). Playable / ally Thrug and enemy Temper Tiger unchanged.
+export const C_ENEMY_SPD = { mul: 2 };
 // Player finisher (all playable heroes): when a punch / finishing counter would kill the target, or they are at
 // or under 10% HP, the punch impales them through the torso (cheap blood), then the body is peeled off the fist and tossed.
 // Villain C's leg-grab spin-launch counter is exempt and stays a launch.
@@ -242,6 +246,7 @@ export class Combat {
   chooseAttack(r) { return chooseVillainAttack(r); }
   chooseAllyAttack(r) { return chooseAllyHeroAttack(r); }
   // Tiger / Centurion as the AI ally may use their player RT beam; villains (including Thrug) may not.
+  isEnemyThrug(h) { return !!(h && h.key === 'villainC' && !h.playable && h !== this.player && h !== this.ally && !h._tigerFoe); } // enemy Thrug (incl. wave clones); not player / ally Thrug, not enemy Tiger
   isBeamAlly(h) { return !!(h && ((this.ally === h && h !== this.player && (h.key === 'tiger' || h.key === 'centurion' || h.key === 'blackFeud')) || (h._tigerFoe && h !== this.player))); } // (h._tigerFoe: the pause-menu Enemy Temper Tiger rolls the same blast / grab / punch mix as the ally)
 
   // ---------- AI brains (one per villain) ----------
@@ -419,12 +424,13 @@ export class Combat {
     h.aim.copy(aim).normalize();
     if (move === 'tackle' && (h.def.noFly || h.groundOnly)) { h.aim.y = 0; if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); } // Black Feud: the grab lunge runs along the ground
     h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
-    h.cd[move] = MOVES[move].cd;
+    h.cd[move] = MOVES[move].cd * (this.isEnemyThrug(h) ? 1 / C_ENEMY_SPD.mul : 1); // enemy Thrug: 2x attack speed
     if (move === 'blast' && (h.def.style === 'clean' || h.def.style === 'fire' || h.def.lightning)) { Object.assign(h.action, { beam: true, dur: 99, onT: 0, hitT: 0, dmgAcc: 0 }); h.cd.blast = 0; }
     const villainAtk = h !== this.player && !!h.def.villain && !h.playable && (kind === 'punch' || kind === 'grab' || kind === 'tackle');
     if (villainAtk) {
       // 1.2 s world-time wind-up: warning on now, the lunge / charge starts later so the hit lands at impactAt
-      const tel = h.def.swat ? SWAT.telegraph : VILLAIN_ATK.telegraph; // SWAT: short wind-up, no yellow warning (harmless)
+      let tel = h.def.swat ? SWAT.telegraph : VILLAIN_ATK.telegraph; // SWAT: short wind-up, no yellow warning (harmless)
+      if (this.isEnemyThrug(h)) tel /= C_ENEMY_SPD.mul; // enemy Thrug: 2x attack speed (1.2 s -> 0.6 s warning)
       const act = h.action; act.warn = !h.def.swat; act.telegraph = tel; act.telegraphDur = tel;
       act.impactAt = this.wt + tel; act.dur = tel + MOVES[move].dur; act.pending = kind === 'punch' ? 'dash' : 'launch'; act.swingT = 0;
       return true;
@@ -640,7 +646,7 @@ export class Combat {
       for (const k in h.cd) h.cd[k] = Math.max(0, h.cd[k] - hdt);
       if (h.invulnT > 0) h.invulnT = Math.max(0, h.invulnT - hdt);
       // the punch wind-up holds while the dash is still closing the gap, so the fist lands on arrival
-      if (h.action) { if (!(h.action.dash && h.action.t >= 0.08)) h.action.t += hdt; }
+      if (h.action) { if (!(h.action.dash && h.action.t >= 0.08)) { const at = h.action.type; h.action.t += hdt * (this.isEnemyThrug(h) && (at === 'punch' || at === 'tackle' || at === 'tornado') ? C_ENEMY_SPD.mul : 1); } } // enemy Thrug: attacks play 2x as fast
       this.maybeMidKnockRecover(h, hdt);
     }
     // grab counter: Y while a villain holds you (player only: A/B and playable/ally Thrug never auto-counter).
@@ -709,7 +715,7 @@ export class Combat {
     if (act.type === 'leggrab') { if (act.t >= act.dur) { a.action = null; a.legGrabbing = null; } return; }
     const m = MOVES[act.type] || MOVES.punch;
     if (act.pending || act.telegraph > 0) { this.telegraphStep(dt, a, act); if (act.pending || act.telegraph > 0) return; }
-    if (act.swingT !== undefined && !act.pending) act.swingT += dt;
+    if (act.swingT !== undefined && !act.pending) act.swingT += dt * (this.isEnemyThrug(a) ? C_ENEMY_SPD.mul : 1); // enemy Thrug: 2x
     if (act.type === 'blast' && act.beam) { this.eyeBeamStep(dt, a, b, act); return; }
     if (act.type === 'blast' && !act.done && act.t >= m.fireAt) { act.done = true; this.fireBlast(a, b); }
     if (act.dash) this.dashStep(dt, a, act);
@@ -1145,7 +1151,7 @@ export class Combat {
     a.yaw = yaw; a.aim.set(Math.sin(yaw), 0, Math.cos(yaw)); a.vel.set(0, 0, 0);
     a.action = { type: 'leggrab', t: 0, dur: LEG.dur, rate: 0, thrown: false, victim: v, y0: a.pos.y };
     a.legGrabbing = v; v.legGrabbedBy = a; v.state = 'air'; v.legAlpha = -Math.PI + 0.9;
-    if (a !== this.player) { this.brainOf(a).legCd = LEG.cd; for (const e of this.enemies) if (e !== a) { const b2 = this.brainOf(e); b2.legCd = Math.max(b2.legCd, 3); } } this.lastCombat = this.t;
+    if (a !== this.player) { this.brainOf(a).legCd = this.isEnemyThrug(a) ? LEG.cd / C_ENEMY_SPD.mul : LEG.cd; for (const e of this.enemies) if (e !== a) { const b2 = this.brainOf(e); b2.legCd = Math.max(b2.legCd, 3); } } this.lastCombat = this.t;
     this.stats.hits.push({ t: this.t, kind: 'legGrab', amount: 0, target: v.key, attacker: a.key });
     if (v === this.player) this.hud?.say(`${a.def.name} grabbed your leg! Y to counter`);
     whooshSound(a.def.style === 'fire');
@@ -1937,11 +1943,11 @@ export class Combat {
       if (close || passing || afterDodge || behind) {
         const ch = afterDodge ? LEG.dodgeChance : passing ? LEG.passChance : behind ? PURSUIT.behindChance : LEG.chance;
         if (this.forceLegGrab || Math.random() < ch) { this.legGrab(ai, player); C.lastAtk = this.wt; C.starts.push({ t: +this.t.toFixed(3), key: ai.key, type: 'leggrab' }); return inp; }
-        B.legCd = 1.2; // missed the roll: try again a bit later
+        B.legCd = this.isEnemyThrug(ai) ? 0.6 : 1.2; // missed the roll: try again a bit later (enemy Thrug: 2x attack speed)
       }
     }
     if (B.think <= 0 && this.canAct(ai) && !player.ragdoll && !(busy && !lead)) {
-      B.think = 0.28 + Math.random() * 0.4;
+      B.think = (0.28 + Math.random() * 0.4) * (this.isEnemyThrug(ai) ? 1 / C_ENEMY_SPD.mul : 1); // enemy Thrug decides 2x as often
       if (ai.def.tornado && !ai.playable && (ai.cd.tornado || 0) <= 0 && d <= TORNADO.galeR + 10 && (this.forceTornado || Math.random() < TORNADO.chance) && (this.enemies.length < 2 || (this.canStartAttack(ai) && !busy && !this.enemies.some(e => e !== ai && !e.ko && e.action?.type === 'tornado')))) { // (several Thrugs: one telegraph / one hold on the player at a time)
         if (this.startTornado(ai, player)) { C.lastAtk = this.wt; return inp; }
       }
@@ -2174,14 +2180,14 @@ export class Combat {
     if (target && !target.ko) {
       const to = this.chest(target, V()).sub(this.chest(h, V())); if (to.lengthSq() > 1e-6) h.aim.copy(to.normalize());
     }
-    const tel = enemy ? TORNADO.telegraph : TORNADO.playerWind;
+    const tel = enemy ? (this.isEnemyThrug(h) ? TORNADO.telegraph / C_ENEMY_SPD.mul : TORNADO.telegraph) : TORNADO.playerWind; // enemy Thrug: 2x attack speed
     h.action = {
       type: 'tornado', kind: 'tornado', t: 0, dur: tel + TORNADO.gale + 0.4,
       target: target && !target.ko ? target : null,
       warn: !!enemy, telegraph: tel, telegraphDur: tel,
       impactAt: this.wt + tel, pending: null, gale: 0, punched: false,
     };
-    h.cd.tornado = TORNADO.cd;
+    h.cd.tornado = this.isEnemyThrug(h) ? TORNADO.cd / C_ENEMY_SPD.mul : TORNADO.cd;
     this.lastCombat = this.t;
     this.coord.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: h.key, type: 'tornado' });
     if (this.coord.starts.length > 80) this.coord.starts.shift();
@@ -2199,16 +2205,17 @@ export class Combat {
       if (act.telegraph > 0) return;
       act.warn = false; act.gale = 0; this.clearWarn(a); act.warn = false;
     }
-    act.gale = (act.gale || 0) + dt;
+    const gdt = this.isEnemyThrug(a) ? dt * C_ENEMY_SPD.mul : dt; // enemy Thrug: tornado plays 2x as fast (gale + pull, same distance)
+    act.gale = (act.gale || 0) + gdt;
     const chest = this.chest(a, t1);
     this.fx.vortex?.(chest, T.galeR, 1 + act.gale, dt);
     if (tgt && !(tgt.dodgeUntil > this.t && tgt.invulnT > 0)) {
       const to = chest.clone().sub(this.chest(tgt, t2));
       const d = to.length() || 1; to.divideScalar(d);
       if (d > T.hold) {
-        const step = Math.min(d - T.hold, T.pull * dt);
+        const step = Math.min(d - T.hold, T.pull * gdt);
         tgt.pos.addScaledVector(to, step);
-        tgt.vel.lerp(to.clone().multiplyScalar(14), Math.min(1, dt * 6));
+        tgt.vel.lerp(to.clone().multiplyScalar(14), Math.min(1, gdt * 6));
         if (tgt.state === 'ground' && tgt.pos.y > 0.4) tgt.state = 'air';
       }
     } else if (tgt && tgt.dodgeUntil > this.t && !act.dodged) {
