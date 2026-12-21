@@ -996,7 +996,7 @@ function tick(raw) { // one full game frame (tests drive it directly with a fixe
   const inp = input.update(dt);
   if (inp.anyPressed || inp.superPressed) unlockAudio(); // controller presses (may not count as a gesture everywhere)
   if (started && inp.menuPressed) { if (menuOpen) closeMenu(); else openMenu(); }
-  if (menuOpen) { handleMenuNav(dt, inp); return; } // world is frozen while the pause menu is open
+  if (menuOpen) { combat.syncBeamSfx(true); handleMenuNav(dt, inp); return; } // world is frozen while the pause menu is open (beam loops fade out too)
   if (inp.hudPressed) hud.toggle();
   if (inp.qualityPressed) hud.say('Graphics: ' + quality.cycle());
   const h = heroes[idx];

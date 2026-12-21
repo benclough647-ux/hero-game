@@ -687,6 +687,7 @@ export class Combat {
     setWorldSfx(false);
     const odt = o => o && o !== player ? wdt : dt; // beams run on their owner's clock
     this.updateBeam(odt(this.beam?.owner)); this.updateEyeBeam(odt(this.eyeBeam?.owner));
+    this.syncBeamSfx();
     for (const h of all) { const hdt = h === player ? dt : wdt; setWorldSfx(h !== player);
       if (h.ragdoll && !h.tossHeld) this.ragdollStep(hdt, h); // (held by the player for the ally toss: pinned by allytoss.js)
       if (h.grabbedBy) this.carryStep(h.grabbedBy, h);
@@ -1568,7 +1569,8 @@ export class Combat {
     const roar = a.def.style === 'fire', C = roar ? ROAR : EYE, kind = roar ? 'roar' : 'eyebeam';
     const isP = a === this.player, inp = isP ? this.pInp : null;
     const foe0 = !!a._tigerFoe; // pause-menu Enemy Temper Tiger: his beam hunts the player / ally instead
-    if (!act.sfx) act.sfx = (roar ? roarSound() : laserSound()) || { stop() {} }; // roar sample / laser start -> loop -> tail
+    if (!act.sfx) { act.sfx = (roar ? roarSound() : laserSound()) || { stop() {} }; // roar sample / laser start -> loop -> tail
+      (this._beamSfx ||= []).push({ owner: a, act, sfx: act.sfx }); } // tracked so syncBeamSfx can stop it if this beam is interrupted
     const chg = foe0 ? FOE_BEAM.charge : C.charge; // longer wind-up for the enemy Tiger so the player can react
     a.eyeGlow = Math.min(1, act.t / chg);
     const mid = this.beamOrigin(a, V());
@@ -1651,6 +1653,22 @@ export class Combat {
     }
     act.sfx?.stop();
     a.action = null; a.cd.blast = 0.8; a.eyeGlow = 0; a.beamTarget = null;
+  }
+  // Beam sounds (Tiger fire breath / roar loop, Centurion + Black Feud laser loop) used to be stopped only by endEyeBeam or by
+  // updateEyeBeam through the single this.eyeBeam slot. If a beam was interrupted (grab, knockback, ragdoll, KO, dodge, hero / ally
+  // swap, ally parked...) while another hero's beam owned that slot, or a new beam started before the next updateEyeBeam, the
+  // interrupted loop lost its only reference and kept playing forever. Every beam sound is now tracked with the action that
+  // started it and stopped as soon as that action is no longer its owner's current beam (or the owner is gone / KO / parked).
+  syncBeamSfx(force = false) {
+    const L = this._beamSfx; if (!L || !L.length) return;
+    let w = 0;
+    for (const e of L) {
+      const o = e.owner, live = !force && o.action === e.act && !!e.act.beam && !o.ko && !o.disposed && !o.parked;
+      if (live) { L[w++] = e; continue; }
+      try { e.sfx?.stop(); } catch (err) { /* audio is optional */ }
+      if (e.act.sfx === e.sfx) e.act.sfx = null; // still beaming (e.g. pause menu): eyeBeamStep starts a fresh loop when it resumes
+    }
+    L.length = w;
   }
   updateEyeBeam(dt) {
     const eb = this.eyeBeam, on = eb && eb.on && eb.owner.action?.beam;
