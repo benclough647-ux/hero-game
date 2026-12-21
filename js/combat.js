@@ -57,7 +57,16 @@ export function chooseVillainAttack(r = Math.random()) {
 // Ally hero attack mix (Ben): when Tiger or Centurion is the AI ally, each attack decision is
 // 25% that hero's RT special (roar blast / eye beam), 25% grab, 50% punch. Thrug as an ally keeps the villain mix.
 export const FOE_BEAM = { charge: 1.2, range: 90 }; // enemy Temper Tiger (pause menu): beam wind-up (s, = TORNADO.telegraph) and the range he starts it from. His beam takes Thrug's tornado slot: TORNADO.chance per think, TORNADO.cd between uses
-export const ALLY_ATK = { blast: 0.25, grab: 0.25, punch: 0.50 };
+// Ben (t207u): the ally acts at twice the enemy tempo. delayMul scales every ally attack delay relative to the enemy equivalent:
+// the think interval between decisions, the per-move cooldown and the gap between attack starts (enemies keep 0.28-0.68 s think,
+// MOVES cd and VILLAIN_AI.gap). The ally never has the enemies' 1.2 s yellow wind-up (it would be 0.6 s at half), and it no longer
+// waits for an enemy's wind-up / lunge to finish before it may swing.
+export const ALLY_ATK = { blast: 0.25, grab: 0.25, punch: 0.50, delayMul: 0.5 };
+// ally leash (Ben t207u): the ally stays within radius m of the player (large, so it isn't in your face). It may chase a foe up to
+// radius + stretch from the player and stay out of the radius for at most grace s, then drifts back until inside radius * back.
+// With no foe it idles (no hovering at your elbow) and only moves in once you are more than idle m away.
+// huntFar: an enemy more than this far from the ally gives up the ally slot (see allyHunter).
+export const ALLY_AI = { radius: 32, stretch: 20, grace: 4, back: 0.75, idle: 14, boostFar: 42, huntFar: 110 };
 export function chooseAllyHeroAttack(r = Math.random()) {
   if (r < ALLY_ATK.blast) return 'blast';
   if (r < ALLY_ATK.blast + ALLY_ATK.grab) return 'grab';
@@ -206,7 +215,7 @@ export class Combat {
   constructor(scene, fx, city, cam, hud) {
     this.scene = scene; this.fx = fx; this.city = city; this.cam = cam; this.hud = hud;
     this.projectiles = []; this.t = 0; this.wt = 0; this.lastCombat = -99; this.enemies = [];
-    this.coord = { lastAtk: -9, lead: 0, leadT: 5, starts: [] }; // villain coordination (see VILLAIN_AI)
+    this.coord = { lastAtk: -9, allyLast: -9, hunter: null, lead: 0, leadT: 5, starts: [] }; // villain coordination (see VILLAIN_AI)
     this.flick = { armed: true, cd: 0, switches: 0 }; this.lockTgt = null; this.dodgeIn = { cd: 0, n: 0 }; this.counterWin = 0;
     this.bump = { lb: false, rb: false, lbT: 0, rbT: 0 }; this.wRate = 1;
     this.stats = { hits: [] }; // for automated tests
@@ -241,7 +250,7 @@ export class Combat {
     this.cGold0 = new THREE.Color(7, 6, 3.5); this.cGold1 = new THREE.Color(2.5, 1.6, 0.4);
     this.lockOn = false; this.lockLostT = 0; this.lockPop = 0; this.reticle = makeReticle(); scene.add(this.reticle);
     // faint yellow attack telegraph (glow on the villain; HUD draws a soft screen-edge tint). Xbox-safe: no post-processing.
-    this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.ALLY_ATK = ALLY_ATK; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.C_GRAB_COUNTER = C_GRAB_COUNTER; this.C_ENEMY_DMG = C_ENEMY_DMG; this.C_ENEMY_KB = C_ENEMY_KB; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND;
+    this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.ALLY_ATK = ALLY_ATK; this.ALLY_AI = ALLY_AI; this.VILLAIN_AI = VILLAIN_AI; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.C_GRAB_COUNTER = C_GRAB_COUNTER; this.C_ENEMY_DMG = C_ENEMY_DMG; this.C_ENEMY_KB = C_ENEMY_KB; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND;
   }
   chooseAttack(r) { return chooseVillainAttack(r); }
   chooseAllyAttack(r) { return chooseAllyHeroAttack(r); }
@@ -424,7 +433,7 @@ export class Combat {
     h.aim.copy(aim).normalize();
     if (move === 'tackle' && (h.def.noFly || h.groundOnly)) { h.aim.y = 0; if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); } // Black Feud: the grab lunge runs along the ground
     h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
-    h.cd[move] = MOVES[move].cd * (this.isEnemyThrug(h) ? 1 / C_ENEMY_SPD.mul : 1); // enemy Thrug: 2x attack speed
+    h.cd[move] = MOVES[move].cd * (this.isEnemyThrug(h) ? 1 / C_ENEMY_SPD.mul : 1) * (this.isAllyAI(h) ? ALLY_ATK.delayMul : 1); // enemy Thrug: 2x attack speed; the AI ally recovers twice as fast as an enemy
     if (move === 'blast' && (h.def.style === 'clean' || h.def.style === 'fire' || h.def.lightning)) { Object.assign(h.action, { beam: true, dur: 99, onT: 0, hitT: 0, dmgAcc: 0 }); h.cd.blast = 0; }
     const villainAtk = h !== this.player && !!h.def.villain && !h.playable && (kind === 'punch' || kind === 'grab' || kind === 'tackle');
     if (villainAtk) {
@@ -548,6 +557,7 @@ export class Combat {
     amount = Math.round(clamp(amount, 1, (extra.cap ?? 60) * (enemyC ? C_ENEMY_DMG.mul : 1)));
     target.hp = Math.max(0, target.hp - amount); target.lastHitT = this.t; this.lastCombat = this.t;
     this.stats.hits.push({ t: this.t, kind, amount, target: target.key, attacker: attacker?.key, ...extra });
+    if (attacker && attacker === this.ally && attacker !== this.player && this.enemies.includes(target)) this.brainOf(attacker).landed = target; // the ally switches foe after a hit (see allyInput)
     if (target.hp <= 0) { if (target.def?.swat) this.swatBlood(target, attacker); this.knockOut(target, extra); }
     return amount;
   }
@@ -1152,7 +1162,7 @@ export class Combat {
     a.yaw = yaw; a.aim.set(Math.sin(yaw), 0, Math.cos(yaw)); a.vel.set(0, 0, 0);
     a.action = { type: 'leggrab', t: 0, sc: 0, dur: LEG.dur, rate: 0, thrown: false, victim: v, y0: a.pos.y };
     a.legGrabbing = v; v.legGrabbedBy = a; v.state = 'air'; v.legAlpha = -Math.PI + 0.9;
-    if (a !== this.player) { this.brainOf(a).legCd = this.isEnemyThrug(a) ? LEG.cd / C_ENEMY_SPD.mul : LEG.cd; for (const e of this.enemies) if (e !== a) { const b2 = this.brainOf(e); b2.legCd = Math.max(b2.legCd, 3); } } this.lastCombat = this.t;
+    if (a !== this.player) { this.brainOf(a).legCd = (this.isEnemyThrug(a) ? LEG.cd / C_ENEMY_SPD.mul : LEG.cd) * (this.isAllyAI(a) ? ALLY_ATK.delayMul : 1); for (const e of this.enemies) if (e !== a) { const b2 = this.brainOf(e); b2.legCd = Math.max(b2.legCd, 3); } } this.lastCombat = this.t;
     this.stats.hits.push({ t: this.t, kind: 'legGrab', amount: 0, target: v.key, attacker: a.key });
     if (v === this.player) this.hud?.say(`${a.def.name} grabbed your leg! Y to counter`);
     whooshSound(a.def.style === 'fire');
@@ -1652,7 +1662,7 @@ export class Combat {
       this.fx.shockwaveOriented?.(end, dir, roar ? 0xff8a30 : 0xfff2c8, 10 + 25 * k, 0.5, 0.8); this.shakeNear(end, 0.35 + 0.4 * k);
     }
     act.sfx?.stop();
-    a.action = null; a.cd.blast = 0.8; a.eyeGlow = 0; a.beamTarget = null;
+    a.action = null; a.cd.blast = this.isAllyAI(a) ? 0.4 : 0.8; a.eyeGlow = 0; a.beamTarget = null;
   }
   // Beam sounds (Tiger fire breath / roar loop, Centurion + Black Feud laser loop) used to be stopped only by endEyeBeam or by
   // updateEyeBeam through the single this.eyeBeam slot. If a beam was interrupted (grab, knockback, ragdoll, KO, dodge, hero / ally
@@ -1866,8 +1876,14 @@ export class Combat {
     if (P && (P.grabbedBy || P.legGrabbedBy || P.slammedBy)) return true;
     return this.enemies.some(e => e !== ai && (e.grabbing || e.legGrabbing || e.action?.type === 'tackle' || e.action?.type === 'leggrab'));
   }
+  isAllyAI(h) { return !!(h && this.ally === h && h !== this.player); } // the AI-controlled ally (not an enemy, not the player)
+  // record that ai just started an attack: enemies are staggered by VILLAIN_AI.gap; the ally by half that (ALLY_ATK.delayMul)
+  markAtk(ai) { if (this.isAllyAI(ai)) this.coord.allyLast = this.wt; else this.coord.lastAtk = this.wt; } // (a030c4a: the ally's starts don't push the enemies' gap)
+  // delay constants as the AI uses them (think interval, attack gap), for the ally and for enemies
+  thinkDelay(ai) { return (0.28 + Math.random() * 0.4) * (this.isEnemyThrug(ai) ? 1 / C_ENEMY_SPD.mul : 1) * (this.isAllyAI(ai) ? ALLY_ATK.delayMul : 1); }
+  attackGap(ai) { return VILLAIN_AI.gap * (this.isAllyAI(ai) ? ALLY_ATK.delayMul : 1); }
   canStartAttack(ai) {
-    if (ai && ai === this.ally) return true; // the gap / no-overlap rules keep *enemy* telegraphs readable; they must not lock the ally out
+    if (this.isAllyAI(ai)) return this.wt - (this.coord.allyLast ?? -9) >= this.attackGap(ai); // the ally skips the enemies' gap / no-overlap gate (a030c4a) and keeps its own half-length gap
     if (this.wt - this.coord.lastAtk < VILLAIN_AI.gap) return false;
     // don't overlap 1.2 s telegraphs / lunges (the indicator should be readable as one attack)
     for (const e of this.enemies) {
@@ -1903,7 +1919,8 @@ export class Combat {
     // roles: one villain leads (rushes), the other supports (circles wide); swap every few seconds or when one is down
     const C = this.coord, alive = this.alive();
     if (ai === this.enemies[0]) { C.leadT -= dt; if (C.leadT <= 0) { C.lead = (C.lead + 1) % Math.max(1, this.enemies.length); C.leadT = VILLAIN_AI.lead0 + Math.random() * (VILLAIN_AI.lead1 - VILLAIN_AI.lead0); } }
-    const lead = alive.length < 2 || this.enemies[C.lead] === ai || this.enemies[C.lead]?.ko;
+    const isAlly = this.isAllyAI(ai); // the ally is always the lead: it rushes in instead of circling wide at supportDist like a second villain
+    const lead = isAlly || alive.length < 2 || this.enemies[C.lead] === ai || this.enemies[C.lead]?.ko;
     const c = ai.aiCam;
     if (ai.grabbing || ai.legGrabbing) { c.yawFacing = ai.yaw; return inp; } // holding someone: the choke / swing logic decides
     if (ai.ko || ai.ragdoll || ai.grabbedBy || ai.legGrabbedBy || this.aiOff) return inp;
@@ -1937,8 +1954,8 @@ export class Combat {
     // keep fighting distance: the lead approaches / rushes, the support circles wider on its own side
     B.strafeT -= dt; if (B.strafeT < 0) { B.strafe = (Math.random() < 0.7 ? 1 : -1) * (B.i % 2 ? -1 : 1); B.strafeT = 1.5 + Math.random() * 2; }
     B.think -= dt;
-    const busy = this.grabBusy(ai);
-    const ideal = !lead || busy ? VILLAIN_AI.supportDist : B.mode === 'rush' || flee ? 2.2 : 16; // a fleeing player: the lead closes right in
+    const busy = this.grabBusy(ai), holdOff = !isAlly && busy; // (an enemy grabbing doesn't slow the ally's approach or decisions; attack starts still check grabBusy)
+    const ideal = !lead || holdOff ? VILLAIN_AI.supportDist : B.mode === 'rush' || flee ? 2.2 : 16; // a fleeing player: the lead closes right in
     let fwd = d > ideal + 4 ? 1 : d < ideal - 4 ? -0.7 : 0;
     let side = (B.mode === 'rush' || flee) && lead ? 0 : B.strafe * (d < 40 ? 0.8 : 0.2);
     // keep apart from the other villain (no stacking on the same spot)
@@ -1971,17 +1988,17 @@ export class Combat {
       const behind = flee && d < PURSUIT.behindR; // catching up from behind: longer reach, better odds
       if (close || passing || afterDodge || behind) {
         const ch = afterDodge ? LEG.dodgeChance : passing ? LEG.passChance : behind ? PURSUIT.behindChance : LEG.chance;
-        if (this.forceLegGrab || Math.random() < ch) { this.legGrab(ai, player); C.lastAtk = this.wt; C.starts.push({ t: +this.t.toFixed(3), key: ai.key, type: 'leggrab' }); return inp; }
-        B.legCd = this.isEnemyThrug(ai) ? 0.6 : 1.2; // missed the roll: try again a bit later (enemy Thrug: 2x attack speed)
+        if (this.forceLegGrab || Math.random() < ch) { this.legGrab(ai, player); this.markAtk(ai); C.starts.push({ t: +this.t.toFixed(3), key: ai.key, type: 'leggrab' }); return inp; }
+        B.legCd = (this.isEnemyThrug(ai) ? 0.6 : 1.2) * (this.isAllyAI(ai) ? ALLY_ATK.delayMul : 1); // missed the roll: try again a bit later (enemy Thrug: 2x attack speed)
       }
     }
     if (B.think <= 0 && this.canAct(ai) && !player.ragdoll && !(busy && !lead)) {
-      B.think = (0.28 + Math.random() * 0.4) * (this.isEnemyThrug(ai) ? 1 / C_ENEMY_SPD.mul : 1); // enemy Thrug decides 2x as often
+      B.think = this.thinkDelay(ai); // enemy Thrug decides 2x as often; the ally twice as often as an enemy
       if (ai.def.tornado && !ai.playable && (ai.cd.tornado || 0) <= 0 && d <= TORNADO.galeR + 10 && (this.forceTornado || Math.random() < TORNADO.chance) && (this.enemies.length < 2 || (this.canStartAttack(ai) && !busy && !this.enemies.some(e => e !== ai && !e.ko && e.action?.type === 'tornado')))) { // (several Thrugs: one telegraph / one hold on the player at a time)
-        if (this.startTornado(ai, player)) { C.lastAtk = this.wt; return inp; }
+        if (this.startTornado(ai, player)) { this.markAtk(ai); return inp; }
       }
       if (ai._tigerFoe && (ai.cd.tornado || 0) <= 0 && d <= FOE_BEAM.range && !(player.grabbedBy || player.legGrabbedBy) && (this.forceFoeBeam || Math.random() < TORNADO.chance) && (this.enemies.length < 2 || (this.canStartAttack(ai) && !busy && !this.enemies.some(e => e !== ai && !e.ko && e.action?.type === 'blast')))) { // enemy Temper Tiger: his fire beam is the special in Thrug's tornado slot (same chance, cooldown, one-at-a-time rule)
-        if (this.start(ai, 'blast', dir, player)) { ai.cd.tornado = TORNADO.cd; C.lastAtk = this.wt; C.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ai.key, type: 'blast' }); if (C.starts.length > 80) C.starts.shift(); B.mode = 'circle'; return inp; }
+        if (this.start(ai, 'blast', dir, player)) { ai.cd.tornado = TORNADO.cd; this.markAtk(ai); C.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ai.key, type: 'blast' }); if (C.starts.length > 80) C.starts.shift(); B.mode = 'circle'; return inp; }
       }
       const beamAlly = this.isBeamAlly(ai) && !ai._tigerFoe; // (the enemy Tiger uses the plain villain mix like Thrug: 25% grab / 50% punch / 25% tackle)
       let type = beamAlly ? this.chooseAllyAttack() : this.chooseAttack();
@@ -1991,7 +2008,7 @@ export class Combat {
         const pBusy = player.grabbedBy || player.legGrabbedBy;
         if ((ai.cd.blast || 0) <= 0 && !pBusy && d <= range && this.canStartAttack(ai)) {
           if (this.start(ai, 'blast', dir, player)) {
-            C.lastAtk = this.wt; C.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ai.key, type: 'blast' });
+            this.markAtk(ai); C.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ai.key, type: 'blast' });
             if (C.starts.length > 80) C.starts.shift();
             B.mode = 'circle'; return inp;
           }
@@ -2002,7 +2019,7 @@ export class Combat {
       const behind = dir.dot(V(Math.sin(player.yaw), 0, Math.cos(player.yaw))) > 0.35;
       const below = ai.pos.y + 0.8 < player.pos.y;
       if ((type === 'grab' || behind || below) && player.def.tornado && pFree && !busy && this.canStartAttack(ai) && d < LEG.passRange + 2) {
-        this.legGrab(ai, player); C.lastAtk = this.wt; C.starts.push({ t: +this.t.toFixed(3), key: ai.key, type: 'leggrab' }); return inp;
+        this.legGrab(ai, player); this.markAtk(ai); C.starts.push({ t: +this.t.toFixed(3), key: ai.key, type: 'leggrab' }); return inp;
       }
       const range = type === 'punch' ? VILLAIN_ATK.punchRange : type === 'grab' ? VILLAIN_ATK.grabRange : VILLAIN_ATK.tackleRange;
       const minR = type === 'punch' ? VILLAIN_ATK.punchMin : type === 'grab' ? VILLAIN_ATK.grabMin : VILLAIN_ATK.tackleMin;
@@ -2077,6 +2094,16 @@ export class Combat {
     const P = this.player, A = this.ally;
     if (!A || A === P || A.ko || A.parked || A.disposed || A.playable && A === P) return P;
     const B = this.brainOf(ai);
+    // Ben t207u: with two or more enemies, only ONE of them (the ally hunter) goes after the ally; the rest focus on the player.
+    // The hunter keeps the slot until it is down, leaves the fight or is further than huntFar from the ally; then the nearest takes it.
+    const pack = this.enemies.filter(e => !e.ko && !e.parked && !e.disposed);
+    if (pack.length >= 2 && pack.includes(ai)) {
+      let H = this.coord.hunter;
+      if (H && (!pack.includes(H) || H.pos.distanceTo(A.pos) > ALLY_AI.huntFar)) H = null;
+      if (!H) { H = pack.reduce((m, e) => e.pos.distanceTo(A.pos) < m.pos.distanceTo(A.pos) ? e : m, pack[0]); this.coord.hunter = H; }
+      B.prey = H === ai ? A : P;
+      return B.prey;
+    }
     if (dt) B.preyT = (B.preyT || 0) - dt;
     if (!B.prey || B.prey.ko || B.prey.parked || B.preyT <= 0) {
       const closer = A.pos.distanceTo(ai.pos) + 4 < P.pos.distanceTo(ai.pos);
@@ -2177,17 +2204,35 @@ export class Combat {
     }
     if (B.rescue) { B.rescue = false; B.think = 0.15 + Math.random() * 0.2; }
     const live = this.alive().filter(e => e !== ally && !e.disposed);
-    const foe = live.length ? live.reduce((b, e) => ally.pos.distanceTo(e.pos) < ally.pos.distanceTo(b.pos) ? e : b, live[0]) : null;
-    if (!foe) {
-      // no villains: fly alongside the player
+    const L = ALLY_AI, sep = ally.pos.distanceTo(player.pos);
+    // sticky foe (Ben t207u): keep the current target until the ally lands a hit on it, then switch to a different live enemy
+    let foe = B.foe && live.includes(B.foe) ? B.foe : null;
+    if (B.landed) {
+      const hit = B.landed; B.landed = null;
+      if (foe && hit !== foe) { /* a stray hit on someone else while fighting foe: keep foe */ } else {
+      const others = live.filter(e => e !== hit);
+      if (others.length) foe = others.reduce((m, e) => ally.pos.distanceTo(e.pos) < ally.pos.distanceTo(m.pos) ? e : m, others[0]);
+      else foe = live.includes(hit) ? hit : foe;
+      }
+    }
+    if (!foe && live.length) foe = live.reduce((m, e) => ally.pos.distanceTo(e.pos) < ally.pos.distanceTo(m.pos) ? e : m, live[0]);
+    B.foe = foe;
+    // leash: out of the radius for longer than grace s, or further than radius + stretch, the ally drifts back to the player
+    if (sep > L.radius) B.outT = (B.outT || 0) + dt; else B.outT = 0;
+    if (!B.returning && (sep > L.radius + L.stretch || B.outT > L.grace)) B.returning = true;
+    else if (B.returning && sep <= L.radius * L.back) B.returning = false;
+    if (!foe || B.returning) {
+      // no villains, or drifting back inside the leash: head for a spot beside the player
       const inp = { moveX: 0, moveY: 0, jump: false, jumpPressed: false, jumpReleased: false, boost: 0, descend: 0, cancelPressed: false };
       const off = V(Math.cos(player.yaw + 1.2) * 8, 0, Math.sin(player.yaw + 1.2) * 8);
       const goal = player.pos.clone().add(off); goal.y = Math.max(player.pos.y, 1);
       const to = goal.sub(ally.pos); const d = to.length();
       const c = ally.aiCam; const flat = V(to.x, 0, to.z); if (flat.lengthSq() > 1e-6) flat.normalize();
       c.flatForward.copy(flat); c.right.set(-flat.z, 0, flat.x); c.yawFacing = Math.atan2(flat.x, flat.z); c.forward.copy(d > 1e-3 ? to.normalize() : flat);
-      inp.moveY = d > 3 ? 1 : 0; inp.boost = d > 20 ? 1 : 0;
-      if (player.state !== 'ground' && ally.state === 'ground') ally.forceFly();
+      const stop = foe ? 3 : L.idle; // with a foe it returns well inside the radius; with none it only moves in once far away
+      inp.moveY = d > stop ? 1 : 0; inp.boost = d > (foe ? 20 : L.boostFar) ? 1 : 0;
+      if (player.state !== 'ground' && ally.state === 'ground' && typeof ally.forceFly === 'function') ally.forceFly();
+      if (ally.def.noFly && ally.state === 'fly') inp.descend = 1;
       return inp;
     }
     // run the villain AI against the chosen foe (no 1.2 s telegraph: ally.playable or !villain)
@@ -2197,9 +2242,6 @@ export class Combat {
     this.allyFoe = foe;
     const inp = this.aiInput(dt, ally, foe);
     this.player = was; this.allyFoe = null;
-    // spring back toward the player if we drifted too far
-    const sep = ally.pos.distanceTo(player.pos);
-    if (sep > 55) { inp.moveY = 1; inp.boost = 1; }
     return inp;
   }
 
