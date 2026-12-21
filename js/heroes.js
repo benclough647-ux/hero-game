@@ -1004,6 +1004,7 @@ export class Hero {
     if (A.beamAct && A.beamW > 0.01) this.trackHead(A.beamW * (act?.beam && act.t < A.beamLoop[0] ? 0.2 : 1)); // light tracking during the wind-up so the head can rear back
     if (this.eyeGlowMat) { const gl = this.eyeGlow || 0; this.eyeGlowMat.opacity = Math.min(1, gl * 1.2); for (const m of this.eyeGlows) m.scale.setScalar(0.01 + this.glowSize * gl * (0.85 + 0.15 * Math.sin(this.t * 40))); }
     this.chokePose(dt);
+    this.stompPose(dt);
     if (this.def.lightning) this.boltPose(dt);
     // aim the striking arm at the target (pitch), compensating for whole-body lean
     if (!rd && act && !act.beam && (act.type === 'blast' || act.type === 'punch') && A.upperArmR) {
@@ -1318,6 +1319,57 @@ export class Hero {
       this.aimBone(B('shin.' + side), _c2.set(0, -1, 0).addScaledVector(Fv, -0.08 + (k < 0 ? sw2 : sw) * 0.6).add(out), w);
     }
     this.aimBone(B('neck'), _c2.copy(U).addScaledVector(Fv, -0.35), w * 0.8); // head forced back
+  }
+  // ---- face slam = aerial stomp (Ben t300u) ----
+  // attacker: upright, descending onto the victim with the right leg bent (knee raised, foot driving down) as if stepping on them,
+  //           left leg trailing slightly bent for balance, arms out / up for balance.
+  // victim:   on their back, horizontal, arms thrown up in a guard in front of the face/chest, legs trailing upward as they fall.
+  stompPose(dt) {
+    const A = this.anim; if (!A || !A.B) return;
+    const B = A.B, act = this.action;
+    const att = !this.ragdoll && ((act && act.type === 'tackle' && act.mode === 'slam' && this.grabbing) || this.stompFollow > 0);
+    const vic = !this.ragdoll && this.grabbedBy && this.faceSlamPitch !== undefined;
+    this.stompW = THREE.MathUtils.clamp((this.stompW || 0) + (att ? dt * 16 : -dt * 7), 0, 1);
+    this.stompVW = THREE.MathUtils.clamp((this.stompVW || 0) + (vic ? dt * 14 : -dt * 5), 0, 1);
+    if (this.stompFollow > 0 && !this.ragdoll) this.stompFollow -= dt;
+    const w = this.stompW * this.stompW * (3 - 2 * this.stompW), vw = this.stompVW * this.stompVW * (3 - 2 * this.stompVW);
+    if (w <= 0 && vw <= 0) return;
+    const F = _cf.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)), Rt = _cr.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)), U = _cu.set(0, 1, 0);
+    this.rig.root.updateMatrixWorld(true);
+    if (w > 0) {
+      const dive = att && act?.slam && act.slam.t >= 0.12 ? 1 : 0; // wind-up: knee comes up; dive: foot drives down
+      // stomping leg (right): thigh lifted forward and up, shin folded down so the sole faces the victim
+      this.aimBone(B('thigh.R'), _c1.copy(F).multiplyScalar(0.75).addScaledVector(U, 0.55 + 0.2 * (1 - dive)).addScaledVector(Rt, 0.12), w);
+      this.aimBone(B('shin.R'), _c1.copy(U).multiplyScalar(-1).addScaledVector(F, 0.18 - 0.1 * dive), w);
+      this.aimBone(B('foot.R'), _c1.copy(U).multiplyScalar(-0.55).addScaledVector(F, 0.8), w * 0.8);
+      // balance leg (left): hanging, slightly bent back
+      this.aimBone(B('thigh.L'), _c1.copy(U).multiplyScalar(-0.9).addScaledVector(F, -0.3).addScaledVector(Rt, -0.15), w);
+      this.aimBone(B('shin.L'), _c1.copy(U).multiplyScalar(-0.8).addScaledVector(F, -0.6), w);
+      // arms out to the sides and a little up, balancing
+      for (const [side, k] of [['L', -1], ['R', 1]]) {
+        const so = _c4.copy(Rt).multiplyScalar(k);
+        this.aimBone(B('upper_arm.' + side), _c1.copy(so).multiplyScalar(0.85).addScaledVector(U, 0.35 - 0.25 * dive).addScaledVector(F, -0.2), w);
+        this.aimBone(B('forearm.' + side), _c1.copy(so).multiplyScalar(0.7).addScaledVector(U, 0.55).addScaledVector(F, 0.25), w);
+      }
+      const sp = B('spine'); if (sp) sp.quaternion.multiply(_cd.setFromAxisAngle(_cv.set(1, 0, 0), 0.12 * w));
+    }
+    if (vw > 0) {
+      // body is laid on its back (rotation.x = -PI/2): world up is the body's local +Z (face side). Pose limbs toward world up.
+      const g = this.grabbedBy, t = this.t, fl = Math.sin(t * 11) * 0.12, fl2 = Math.sin(t * 9 + 1.7) * 0.12;
+      const Fw = _c3.copy(F); // attacker's forward
+      for (const [side, k] of [['L', -1], ['R', 1]]) {
+        const so = _c4.copy(Rt).multiplyScalar(k), f = k < 0 ? fl : fl2;
+        // arms: up in front of the face / chest, guarding (hands toward the stomping foot)
+        this.aimBone(B('upper_arm.' + side), _c1.copy(U).multiplyScalar(1.0).addScaledVector(so, 0.35).addScaledVector(Fw, 0.1 + f), vw);
+        this.aimBone(B('forearm.' + side), _c1.copy(U).multiplyScalar(1.0).addScaledVector(so, -0.15).addScaledVector(Fw, 0.1 - f), vw);
+        this.aimBone(B('hand.' + side), _c1.copy(U).multiplyScalar(1.0), vw * 0.8);
+        // legs: trailing upward as they are driven down, knees a little bent
+        this.aimBone(B('thigh.' + side), _c1.copy(U).multiplyScalar(0.85 + f * 0.4).addScaledVector(Fw, -0.45).addScaledVector(so, 0.18), vw);
+        this.aimBone(B('shin.' + side), _c1.copy(U).multiplyScalar(1.0).addScaledVector(Fw, -0.12 - f * 0.4).addScaledVector(so, 0.1), vw);
+      }
+      this.aimBone(B('neck'), _c1.copy(Fw).multiplyScalar(-1).addScaledVector(U, 0.25), vw * 0.7); // face tipped up toward the sky / the stomper
+      this.aimBone(B('head'), _c1.copy(Fw).multiplyScalar(-1).addScaledVector(U, 0.35), vw * 0.6);
+    }
   }
   // Hook for a later Thrug-only body shape (morph targets and/or per-bone scales) from /workspace/gideon/thrug_body/.
   // Leave def.bodyMorph / def.bodyBones / Hero.bodyShapeHooks[key] null until that work is dropped in. No mesh reshape here.
@@ -1697,8 +1749,8 @@ export class Hero {
       if (this.dangleW > 0) r.body.rotation.x = r.body.rotation.x * (1 - this.dangleW) - 0.12 * this.dangleW; // dangling: slight lean back from the throat
       if (this.slammedBy && this.slamPitch) { r.body.rotation.x = this.slamPitch; r.body.rotation.z = 0; } // swung over Tiger's head by the wrists (combat.slamCarry)
       if (this.legGrabbedBy && this.legAlpha !== undefined) { r.body.rotation.x = this.legAlpha; r.body.rotation.z = 0; } // held by the ankle: laid out along the giant swing (combat.legSwingStep)
-      if (this.faceSlamPitch !== undefined && this.grabbedBy) { r.body.rotation.x = this.faceSlamPitch; r.body.rotation.z = 0; } // face slam: driven face-first at the ground
-      if (this.slamLean) r.body.rotation.x += this.slamLean; // ...by the attacker diving over them
+      if (this.faceSlamPitch !== undefined && this.grabbedBy) { r.body.rotation.x = this.faceSlamPitch; r.body.rotation.z = 0; } // face slam = stomp: laid out on their back, horizontal under the stomping foot
+      if (this.slamLean) r.body.rotation.x += this.slamLean; // ...by the attacker coming down onto them
       r.body.rotation.y = 0;
       // Superman punch lunge: stretch out along the dash (pitch the body toward the aim), eased in/out
       const lng = act && act.type === 'punch' && act.lunge && !act.done && !act.pending && !(act.telegraph > 0) ? 1 : 0;

@@ -1169,6 +1169,7 @@ export class Combat {
   // ---- choke option A: super-fast face-first slam into the ground ----
   startFaceSlam(a, b, act) {
     const F = V(Math.sin(a.yaw), 0, Math.cos(a.yaw)), g = this.city.heightAt(a.pos.x + F.x, a.pos.z + F.z, 0.5);
+    b.faceSlamPitch0 = b.rig?.body?.rotation.x ?? 0;
     act.mode = 'slam'; act.slam = { t: 0, F, carry: a.vel.length(), v: SLAM.base, top: Math.max(a.pos.y, g + SLAM.lift) + 1.2, y0: a.pos.y, h0: 0, p: a.pos.clone() };
     this.hud?.say('FACE SLAM!'); whooshSound(a.def.style === 'fire');
     this.stats.hits.push({ t: this.t, kind: 'faceSlamStart', amount: 0, target: b.key, attacker: a.key });
@@ -1178,28 +1179,29 @@ export class Combat {
     const fire = a.def.style === 'fire';
     if (S.t < SLAM.windup) { // rear up with them, then drive down
       const u = S.t / SLAM.windup; S.p.y += (S.top - S.p.y) * Math.min(1, dt * 25); a.pos.copy(S.p); a.rig.root.position.copy(a.pos); a.vel.set(0, 0, 0); // kinematic: Hero.update can't double-move it
-      a.slamLean = -0.3 * u; b.faceSlamPitch = 0.6 * u; this.placeSlamVictim(a, b, F, 0.6 * u);
+      const e = u * u * (3 - 2 * u); a.slamLean = -0.12 * e; b.faceSlamPitch = THREE.MathUtils.lerp(b.faceSlamPitch0 ?? 0, -Math.PI / 2, e); this.placeSlamVictim(a, b, F, e); // wind-up: lift them and roll them onto their back
       S.h0 = a.pos.y - this.city.heightAt(a.pos.x + F.x * 0.9, a.pos.z + F.z * 0.9, 0.5);
       return;
     }
     const dir = V(F.x * SLAM.angle, -1, F.z * SLAM.angle).normalize();
     S.v = Math.min(SLAM.maxSpeed, S.v + SLAM.accel * dt);
     S.p.addScaledVector(dir, S.v * dt); a.pos.copy(S.p); a.vel.set(0, 0, 0); a.state = 'fly'; a.slamSpeed = S.v; a.rig.root.position.copy(a.pos); // (already animated this frame: keep the mesh on the kinematic path)
-    a.slamLean = 0.95; b.faceSlamPitch = 2.25; this.placeSlamVictim(a, b, F, 2.25);
-    const head = t3.copy(b.pos).addScaledVector(F, 0.6); head.y += 0.45 * b.def.height / 1.83;
+    a.slamLean = 0.08; b.faceSlamPitch = -Math.PI / 2; this.placeSlamVictim(a, b, F, 1); // stomp: victim flat on their back under the foot
+    const head = t3.copy(b.pos); // victim's back (they lie flat): hits when it reaches the ground
     const fl = this.city.heightAt(head.x, head.z, 0.5);
     // speed trail
     const P = fire ? this.fx.fire : this.fx.spark, c0 = fire ? this.cFire0 : this.cGold0, c1 = fire ? this.cFire1 : this.cGold1;
     for (let i = 0; i < 8; i++) P.emit(t4.copy(head).add(t2.set((Math.random() - .5) * 0.8, Math.random() * 2.5, (Math.random() - .5) * 0.8)), t1.set(0, 10 + Math.random() * 12, 0), 0.12 + Math.random() * 0.12, c0, c1);
-    if (head.y > fl + 0.12 && S.t < 2.5) return;
+    if (head.y > fl + 0.3 && S.t < 2.5) return;
     // impact: crater, dust plume and damage all scale with the dive momentum
     const speed = S.v + 0.5 * S.carry, pt = V(head.x, fl, head.z);
     this.releaseGrab(a); a.action = null; a.slamLean = 0; a.slamSpeed = 0;
-    b.faceSlamPitch = undefined; b.pos.set(head.x - F.x * 0.6, fl + 0.05, head.z - F.z * 0.6);
+    b.faceSlamPitch = undefined; b.pos.set(head.x, fl + 0.05, head.z); a.stompFollow = 0.28; // follow-through: hold the stomp pose a beat after impact
     const dmg = this.damage(b, Math.min(SLAM.dmgMax, SLAM.dmg0 + SLAM.dmgK * speed), a, 'faceSlam', { speed: Math.round(speed), cap: SLAM.dmgMax, height: +S.h0.toFixed(1) });
     const cp = this.fx.crash(pt.clone(), V(0, 1, 0), mom(speed * 1.25, b), 'ground');
+    this.fx.destruction?.stompShockwave(pt.clone()); // brown dust shockwave, 3x the largest attack shockwave
     this.fx.dustBurst(pt, Math.round(80 + speed * SLAM.dustK), 18 + speed * 0.07);
-    this.fx.shockwave(pt.clone().setY(fl + 0.1), 0xd8d0c0, Math.min(90, 12 + speed * 0.22));
+    this.fx.shockwave(pt.clone().setY(fl + 0.1), 0x8a5a30, Math.min(90, 12 + speed * 0.22) * 3); // brown pressure ring, 3x
     this.fx.impact(pt.clone().setY(fl + 0.3), V(0, 1, 0), clamp(speed / 100, 0.6, 3), false);
     this.fx.flash(pt.clone().setY(fl + 1), fire ? 0xff7020 : 0xfff0c0, 120 + speed * 0.4, 0.4);
     this.burst(pt.clone().setY(fl + 0.5), a, 120, 26); this.shakeNear(pt, Math.max(0.7, this.fx.crashShake(cp)));
@@ -1209,8 +1211,9 @@ export class Combat {
     if (a === this.player) a.fovKick = (a.fovKick || 0) + 12;
     this.slams = (this.slams || 0) + 1; this.lastSlam = { speed: Math.round(speed), dmg, height: +S.h0.toFixed(1), crater: this.fx.destruction?.lastCrash?.craterR ?? 0, dust: this.fx.destruction?.lastCrash?.dust ?? 0, t: this.t };
   }
-  placeSlamVictim(a, b, F, pitch) { // held by the back of the neck in front of / below the fist, face toward the ground
-    b.pos.copy(a.pos).addScaledVector(F, 0.85 - 0.25 * Math.min(1, pitch / 2.25)); b.pos.y += 0.35 - 0.75 * Math.min(1, pitch / 2.25);
+  placeSlamVictim(a, b, F, u) { // stomp: the victim lies on their back just under the attacker's stomping foot (slightly ahead)
+    const k = b.def.height / 1.83;
+    b.pos.copy(a.pos).addScaledVector(F, 0.45 * k); b.pos.y -= (0.55 + 0.75 * u) * k;
     b.vel.set(0, 0, 0); b.yaw = a.yaw; b.state = 'air'; b.knockT = 0.2; b.action = null;
   }
   // ---- grab counter (player only on Y; enemy Thrug auto-counters 50% of grabs) ----
