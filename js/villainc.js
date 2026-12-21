@@ -456,7 +456,22 @@ function applyThrugKit(scene) {
   return scene;
 }
 
+function hasOwnThrugModel(scene) {
+  let own = false;
+  scene.traverse(o => {
+    if (!o.isMesh || !o.material) return;
+    const list = Array.isArray(o.material) ? o.material : [o.material];
+    for (const m of list) if (m && /^thrug_/i.test(m.name || '')) own = true;
+  });
+  return own;
+}
+
 export function applyVillainCLook(scene) {
+  if (hasOwnThrugModel(scene)) {
+    scene.traverse(o => { if (/cape/i.test(o.name || '')) { o.visible = false; o.userData.forceHidden = true; } });
+    scene.userData.thrugPaint = { mode: 'glb', shared: true };
+    return scene;
+  }
   if (thrugKit) return applyThrugKit(scene);
   const cm = cloneMaterials(scene), mats = cm.list;
   let bodySkinned = null;

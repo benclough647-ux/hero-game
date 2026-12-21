@@ -410,7 +410,8 @@ function entranceFor(C, P, slot = 0, n = 1) {
   C.state = 'fly'; C.vel.set(0, -48, 0); C.entranceT = 1.7; C.entranceLand = landY;
 }
 function adoptThrugModel(C) {
-  const cloned = cloneSkinnedGltf(modelCache.villainA.skinned);
+  const src = modelCache?.villainC?.skinned || modelCache?.villainA?.skinned;
+  const cloned = cloneSkinnedGltf(src);
   applyVillainCLook(cloned.scene);
   C.adoptModels({ skinned: cloned }); // must be { skinned } so he gets the skeleton, clips and fists
   C.setQuality?.(quality.preset);
@@ -450,7 +451,7 @@ function preparePlayableThrug() {
     return villainC;
   }
   const C = new Hero('villainC', scene, fx);
-  if (modelCache?.villainA?.skinned) adoptThrugModel(C);
+  if (modelCache?.villainC?.skinned || modelCache?.villainA?.skinned) adoptThrugModel(C);
   C.isPlayer = false; C.playable = true; C.parked = true; C.ko = false; C.setVisible(false);
   if (!villains.includes(C)) villains.push(C);
   if (!everyone.includes(C)) everyone.push(C);
@@ -489,7 +490,7 @@ function preparePlayableVertrumites() {
   if (window.__game && !('playableVerts' in window.__game)) Object.defineProperty(window.__game, 'playableVerts', { get: () => playableVerts }); // test hook
 }
 function spawnVillainC(P) {
-  if (!modelCache?.villainA?.skinned) return null;
+  if (!modelCache?.villainC?.skinned && !modelCache?.villainA?.skinned) return null;
   // Reuse the existing Thrug (the boot playable, or after a previous cycle) rather than loading a second copy
   if (villainC && !villainC.disposed && !villainC._waveClone) {
     // Don't steal him if the player or the ally is already using that instance — spawn a wave clone instead.
@@ -511,7 +512,7 @@ function spawnVillainC(P) {
   return C;
 }
 function spawnEnemyThrugClone(P, slot = 0, n = 1) {
-  if (!modelCache?.villainA?.skinned) return null;
+  if (!modelCache?.villainC?.skinned && !modelCache?.villainA?.skinned) return null;
   const C = new Hero('villainC', scene, fx);
   adoptThrugModel(C);
   C._slot = slot;

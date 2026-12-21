@@ -246,7 +246,7 @@ const lerpAng = (a, b, t) => { let d = ((b - a + Math.PI) % (Math.PI * 2) + Math
 
 // ---------- game-ready GLB models ----------
 // Rigged + animated heroes (skeleton, skinned body/cape LOD0+LOD1, mohawk on the head bone, 12 clips).
-const SKINNED_FILES = { tiger: './assets/tiger_skinned.glb', centurion: './assets/cent_skinned.glb', villainA: './assets/villain_a_skinned.glb', villainB: './assets/villain_b_skinned.glb', swat: './assets/swat_skinned.glb', blackFeud: './assets/black_feud_skinned.glb' };
+const SKINNED_FILES = { tiger: './assets/tiger_skinned.glb', centurion: './assets/cent_skinned.glb', villainA: './assets/villain_a_skinned.glb', villainB: './assets/villain_b_skinned.glb', swat: './assets/swat_skinned.glb', blackFeud: './assets/black_feud_skinned.glb', villainC: './assets/thrug_skinned.glb' };
 // Same models with the textures re-encoded as KTX2 / Basis (GPU-compressed: ~1/4 - 1/8 of the texture memory). Built from the files above by
 // tools/ktx2/convert_all.sh (the originals are untouched). If one fails to load (no transcoder / unsupported browser) the original is used;
 // add ?nokx to the URL to skip them entirely.
@@ -260,6 +260,7 @@ const MODEL_FILES = {
   villainB: [0, 1, 2].map(i => `./assets/cent_game_lod${i}_meshopt.glb`),
   swat: [], // (rigged GLB only: no static fallback; the squad just doesn't spawn if it fails to load)
   blackFeud: [], // (rigged GLB only: if it fails, prepareBlackFeud falls back to the recoloured Villain A clone)
+  villainC: [], // (rigged GLB only: if it fails, adoptThrugModel falls back to the Villain A shader clone)
 };
 
 function prepareMeshes(root) {
