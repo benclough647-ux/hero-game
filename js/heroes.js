@@ -187,7 +187,7 @@ export const HERO_DEFS = {
   villainC: { name: 'THRUG', height: 2.13, build: centurionModel, run: 16, sprint: 42.5, fly: 168.75, flyBoost: 600, flyAccel: 3.5, turn: 6, style: 'clean', tackleSpeed: 240, mass: 1.3,
     villain: true, hp: 3000, punchPower: 1.5, flyPitch: 1.48, flyHand: 'villainC', thumbTuck: [0.5, 0.3, 0, 0], // flyPitch 1.48: face-down, level
     color: '#d02030', scaleRig: true, tornado: true, flightBoomScale: 1.65, tornadoBoomScale: 2.2, grabSpeed: 3,
-    flyPose: 'villainC', flyClip: 'fly_villain3_armsdown', flyClipCruiseOnly: true, flyBones: null,
+    flyPose: 'villainC', flyClip: 'fly_thrug_centurion', flyClipCruiseOnly: true, flyBones: null, // FGD-39: Centurion's arms-ahead cruise pose (was fly_villain3_armsdown)
     bodyMorph: { thrug_muscle: 1 }, bodyBones: null }, // modest Thrug-only body morph in villain_a_skinned.glb (Villain A keeps weight 0)  // SWAT grunt (model by Gideon, /workspace/gideon/swat): a basic human. Villain A's skeleton, bone names and clips with its own
   // low-poly mesh (4.4k tris LOD0 / 1.9k LOD1, one material, one 512 texture shared by every clone). Authored on the 1.83 m rig;
   // scaleRig shrinks it to 1.73 m. On foot only (the AI never flies), punch only (combat.swatInput), 1 HP, his punches do no damage,
@@ -403,6 +403,41 @@ export async function preloadHeroModels(onProgress, renderer) {
   return result;
 }
 
+// Centurion fly_fast local rotations (first key), body + arms + legs; finger bones are left to the hand layer.
+const CENT_FLY_FAST_Q = Object.fromEntries(Object.entries({
+  'chest': [-0.27833, 0.00000, 0.00000, 0.96049],
+  'foot.L': [0.02051, 0.35026, 0.01474, 0.93631],
+  'foot.R': [0.02112, -0.29298, -0.01386, 0.95578],
+  'forearm.L': [-0.00391, -0.12262, -0.03455, 0.99184],
+  'forearm.R': [-0.00623, 0.05765, 0.03421, 0.99773],
+  'hand.L': [0.02222, 0.85333, -0.00024, -0.52089],
+  'hand.R': [-0.02185, 0.73504, 0.00409, 0.67766],
+  'head': [-0.42375, 0.00000, 0.00000, 0.90578],
+  'hips': [0.70642, 0.00000, 0.00000, 0.70779],
+  'neck': [0.02362, 0.00000, 0.00000, 0.99972],
+  'root': [0.70711, 0.00000, 0.00000, -0.70711],
+  'shin.L': [0.00900, -0.05274, 0.00864, 0.99853],
+  'shin.R': [0.00482, 0.03769, -0.00815, 0.99924],
+  'shoulder.L': [-0.37406, -0.50923, -0.43708, 0.64009],
+  'shoulder.R': [-0.38213, 0.50326, 0.42867, 0.64572],
+  'spine': [0.03961, 0.00000, 0.00000, 0.99922],
+  'thigh.L': [0.99584, 0.01019, 0.08646, -0.02692],
+  'thigh.R': [0.99623, -0.01001, -0.08035, -0.03104],
+  'toe.L': [0.04404, 0.39339, -0.18238, 0.90003],
+  'toe.R': [0.01624, -0.39977, 0.19148, 0.89625],
+  'upper_arm.L': [0.50188, -0.35750, -0.22749, 0.75403],
+  'upper_arm.R': [0.48091, 0.41304, 0.27104, 0.72433],
+  'upper_chest': [0.08997, 0.00000, 0.00000, 0.99594],
+}).map(([n, q]) => [n.replace(/\./g, ''), q])); // loaded clips name bones without the dot (upper_armL)
+function buildThrugCenturionFlyClip(src) {
+  const clip = src.clone(); clip.name = 'fly_thrug_centurion';
+  for (const tr of clip.tracks) {
+    const i = tr.name.lastIndexOf('.'); const bone = tr.name.slice(0, i), prop = tr.name.slice(i + 1);
+    const q = prop === 'quaternion' && CENT_FLY_FAST_Q[bone];
+    if (q) for (let k = 0; k < tr.values.length; k += 4) tr.values.set(q, k);
+  }
+  return clip;
+}
 const SKIN_LOOPS = new Set(['idle', 'run', 'run_sprint', 'air', 'fly_hover', 'fly_fast', 'fly_boost', 'tackle', 'fall', 'down', 'sprint_super', 'leg_grabbed_hang']);
 // clips whose playhead is driven from game state (attack timers, knockback, get-up progress)
 const SKIN_DRIVEN = new Set(['blast', 'punch', 'hit', 'getup', 'crouch', 'counter_kick', 'counter_slam', 'land_boom', 'leg_grab_spin', 'leg_counter_curl_punch']);
@@ -840,6 +875,10 @@ export class Hero {
     const mixer = new THREE.AnimationMixer(scene);
     const clips = Object.fromEntries(gltf.animations.map(c => [c.name, c]));
     if (clips.getup) { const c = clips.getup.clone(); c.name = 'crouch'; clips.crouch = c; }
+    // Thrug (FGD-39): cruise flight in Centurion's pose, arms out ahead past the head, legs straight back.
+    // Built from his own arms-down clip (same held-pose layout, fingers / translations kept) with Centurion's
+    // fly_fast body + arm rotations (first key; the tiny leg sway and cape tracks are dropped so it stays still).
+    if (this.key === 'villainC' && clips.fly_villain3_armsdown) clips.fly_thrug_centurion = buildThrugCenturionFlyClip(clips.fly_villain3_armsdown);
     // clean athletic run + sprint (t164u), keyframed from this rig's bind pose; ?oldrun keeps the old retargeted clip
     if (clips.run && !Hero.legacyRun) {
       const sc = buildSprintClips(scene, B, clips.run, { armSpread: this.def.sprintArmSpread ?? (this.def.style === 'fire' || this.def.scaleRig ? 11 : 6) });
