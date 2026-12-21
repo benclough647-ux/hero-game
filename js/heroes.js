@@ -1735,6 +1735,7 @@ export class Hero {
     if (!this.ragdoll && !this.ko && !this.grabbedBy) {
       if (this.superSprint && sp > 10) lv = this.doubleSprint ? 2 : 1;
       else if (act?.type === 'tackle' && (act.mode === 'drive' || !act.mode) && sp > 30) lv = 1.4;
+      else if (act?.type === 'tackle' && act.mode === 'drive' && this.grabbing && sp > 4) lv = 1.4; // Ben t299u: grab sprint (neck carry run) keeps his red lightning even at run pace (the player's steered carry settles near 16 m/s)
     }
     if (Hero.lightningForce !== undefined) lv = Hero.lightningForce;
     this.lightning.update(dt, lv, this, Hero.viewer);

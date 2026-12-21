@@ -845,8 +845,10 @@ const lockPt = new THREE.Vector3();
 const free = h => !h.ragdoll && !h.grabbedBy && !h.slammedBy && !h.legGrabbedBy && !h.tossLock; // (ally toss: allytoss.js moves both bodies)
 // Y: extreme slow motion for the world (villains, their attacks, projectiles, particles, debris, traffic); the hero
 // you play and the camera keep real time. Eased in/out over ~0.3 s. While a villain holds you, Y is the counter instead.
-const SLOWMO = { rate: 0.1, ease: 9 };
-const slow = { on: false, rate: 1, toggles: 0, heldT: 0, byDodge: false, dodgeT: 0, force: false };
+const SLOWMO = { rate: 0.1, ease: 9, bfEffect: 1.5 }; // Ben t299u: playing as Black Feud, the slow-mo effect (how many times slower the world runs) is 1.5x the default: 10x -> 15x slower
+const slow = { on: false, rate: 1, toggles: 0, heldT: 0, byDodge: false, dodgeT: 0, force: false, who: null };
+// slow-motion world rate for the hero you play right now: default 0.1 (world 10x slower); Black Feud 0.1 / 1.5 = 0.0667 (world 15x slower)
+function slowRateFor(P) { return P?.key === 'blackFeud' ? SLOWMO.rate / SLOWMO.bfEffect : SLOWMO.rate; }
 // ally toss (B over a tumbling ally): forces world slow motion for the sequence without touching the Y toggle
 const toss = new AllyToss(combat, { onSlow: on => { if (slow.force === on) return; slow.force = on; if (!slow.on) slowmoSound(on); } });
 // lock-on dodge that actually evades an attack: world slow motion for a short counter window (Y slow-mo already on: it just stays on)
@@ -858,7 +860,9 @@ function canToggleSlowmo(P, dt) { // not while held / thrown, nor for 0.6 s afte
 }
 function stepSlowmo(dt) { // ease the world clock in log space so 1 -> 0.1 feels even
   if (slow.byDodge) { slow.dodgeT -= dt; if (slow.dodgeT <= 0) { slow.byDodge = false; if (slow.on) { slow.on = false; slow.toggles++; slowmoSound(false); } } }
-  const target = slow.on || slow.force ? SLOWMO.rate : 1, k = 1 - Math.exp(-dt * SLOWMO.ease * (slow.force && target < slow.rate ? 2.5 : 1)); // (ally toss: snappier drop into slow motion)
+  const P = heroes[idx], slowFor = slowRateFor(P); // follows the hero you play, so switching to / away from Black Feud retargets at once
+  if (slow.who !== P) { if (slow.who && (slow.on || slow.force) && slowRateFor(slow.who) !== slowFor) slow.rate = slowFor; slow.who = P; } // hero swap during slow motion: the new hero's slow-mo strength applies immediately
+  const target = slow.on || slow.force ? slowFor : 1, k = 1 - Math.exp(-dt * SLOWMO.ease * (slow.force && target < slow.rate ? 2.5 : 1)); // (ally toss: snappier drop into slow motion)
   slow.rate = Math.exp(Math.log(slow.rate) + (Math.log(target) - Math.log(slow.rate)) * k);
   if (Math.abs(slow.rate - target) < 0.002) slow.rate = target;
   setWorldRate(slow.rate); hud.slowmo((1 - slow.rate) / (1 - SLOWMO.rate));
