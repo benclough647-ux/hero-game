@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+export const STILL = { dist: 0.3, rise: 0.45, fullBelow: 0.5, fadeSpeed: 6, ease: 3 }; // extra distance / height (x character scale) while stationary
 // Smooth third-person orbit camera with speed-based FOV/distance and building avoidance.
 export class ThirdPersonCamera {
   constructor(cam) {
@@ -41,7 +42,11 @@ export class ThirdPersonCamera {
     if (!this.inited) { this.target.copy(tgt); this.inited = true; }
     // follow tightly (no lag at 300+ m/s) but smooth small jitter
     this.target.lerp(tgt, 1 - Math.exp(-dt * 40)); this.target.addScaledVector(tgt.clone().sub(this.target), 0.85);
-    const wantDist = lg ? 7.5 * scale : (2.7 * scale + Math.min(1.4, sp * 0.005)) * (hero.charge ? 1 - hero.charge * 0.2 : 1);
+    // stationary framing (all characters): a tiny bit further back and a bit higher when standing / hovering still, so beams are easier to see.
+    // Fades out smoothly as speed rises (fully gone by STILL.fadeSpeed) and is eased over time, so starting / stopping never snaps.
+    const stillRaw = lg ? 0 : 1 - THREE.MathUtils.smoothstep(sp, STILL.fullBelow, STILL.fadeSpeed);
+    this.still = this.still === undefined ? stillRaw : this.still + (stillRaw - this.still) * (1 - Math.exp(-dt * STILL.ease));
+    const wantDist = lg ? 7.5 * scale : (2.7 * scale + STILL.dist * scale * this.still + Math.min(1.4, sp * 0.005)) * (hero.charge ? 1 - hero.charge * 0.2 : 1);
     this.dist += (wantDist - this.dist) * Math.min(1, dt * 3);
     if (hero.boomKick) { this.kick += 24 * hero.boomKick; this.shake(1.0); hero.boomKick = 0; } // sonic boom punch
     if (hero.fovKick) { this.kick += hero.fovKick; this.shake(0.15); hero.fovKick = 0; } // punch dash
@@ -50,11 +55,12 @@ export class ThirdPersonCamera {
     this.fov += (wantFov - this.fov) * Math.min(1, dt * 3);
     this.cam.fov = Math.min(110, this.fov + this.kick); this.cam.updateProjectionMatrix();
     const shoulder = this.right.clone().multiplyScalar(-0.35 * scale);
+    const rise = new THREE.Vector3(0, STILL.rise * scale * this.still, 0); // stationary: sit a bit higher (look direction unchanged, so the hero sits a little lower in frame)
     // pull camera in if a building is in the way
     let d = this.dist; const p = new THREE.Vector3();
-    for (let i = 1; i <= 10; i++) { const t = this.dist * i / 10; p.copy(this.target).addScaledVector(this.forward, -t).add(shoulder);
+    for (let i = 1; i <= 10; i++) { const t = this.dist * i / 10; p.copy(this.target).addScaledVector(this.forward, -t).add(shoulder).add(rise);
       if (city.heightAt(p.x, p.z, 0.5) > p.y - 0.5) { d = Math.max(1.2, t - this.dist / 10); break; } }
-    p.copy(this.target).addScaledVector(this.forward, -d).add(shoulder);
+    p.copy(this.target).addScaledVector(this.forward, -d).add(shoulder).add(rise);
     p.y = Math.max(p.y, 0.6);
     this.cam.position.copy(p); this.cam.lookAt(p.clone().add(this.forward));
     // subtle speed shake (layered sines, no randomness so it stays smooth)
