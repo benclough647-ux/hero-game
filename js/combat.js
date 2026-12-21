@@ -113,6 +113,9 @@ export const BACKHAND = { dur: 0.28, hitAt: 0.12, up: 0.08, boomScale: 2.4 };
 export const TACKLE = { assistCone: 0.5, assistRange: 220, lockTurn: 16, assistTurn: 7, assistMinDot: 0.15, lead: 0.6, catchR: 2.6, playerCatchR: 3.6 };
 // choke grab (tackle connects): hold time, charged punch / spin throw / forward drive tuning
 export const CHOKE = { hold: 5, chargeT: 1.0, spinT: 0.85, spinTurns: 1.5, throwSpeed: 220, driveStick: 0.6 };
+// Thrug (villainC) neck-hold toss (Ben): instead of the spin throw, he keeps hold of the neck and flicks the victim
+// away with one arm. dur = s from the B press to the release; the launch is the spin throw's (throwSpeed, damage, ragdoll).
+export const NECK_TOSS = { dur: 0.36 };
 // Centurion eye beam (player only): charge-up, sustained beam while RT is held, push + tumble scaled by beam time
 export const EYE = { charge: 0.16, min: 0.35, max: 1.8, dps: 24, range: 300, hitR: 1.6, snap: 0.9 };
 // Tiger roar beam: a fire beam from the mouth that uses exactly the eye beam's aim, march, hit test (hitR), damage and push; Tiger keeps his
@@ -1038,6 +1041,7 @@ export class Combat {
         if (a.key === 'villainC') { act.mode = 'backhand'; act.bhT = 0; act.charge = 0; act.hitAt = BACKHAND.hitAt; act.struck = false; act.strikeT = undefined; return; }
         act.mode = 'punch'; act.charge = 0;
       }
+      else if (pick === 'spin' && a.key === 'villainC') { act.mode = 'toss'; act.tossT = 0; act.spinRate = 0; } // Thrug: no spin, an effortless neck-hold flick
       else if (pick === 'spin') { act.mode = 'spin'; act.spinT = 0; act.spinRate = 0; }
       else if (pick === 'drive') {
         // rocket forward carrying the victim: the existing carry / building-smash system takes over
@@ -1084,6 +1088,20 @@ export class Combat {
         this.burst(hp, a, 80 + 120 * c, 20 + 20 * c); this.shakeNear(hp, 0.6 + 0.6 * c);
         if (fire) for (let i = 0; i < 80 * c; i++) this.fx.fire.emit(hp, t4.copy(dir).multiplyScalar(20 + Math.random() * 60).add(t1.set((Math.random() - .5) * 20, (Math.random() - .5) * 20, (Math.random() - .5) * 20)), 0.3 + Math.random() * 0.4, this.cFire0, this.cFire1);
         if (isP) a.fovKick = (a.fovKick || 0) + 6 + 10 * c;
+      }
+      return;
+    }
+    if (act.mode === 'toss') { // Thrug: still facing the victim, one-arm flick, let go near the end of the flick
+      act.tossT += dt; const u = act.tossT / NECK_TOSS.dur; // real time: the lazy flick reads the same for enemy Thrug (his other grab actions run 3x)
+      if (u >= 1) { // let go: same launch as the spin throw (direction, speed, damage, ragdoll, effects)
+        const dir = (isP ? this.camFwd.clone() : this.aiDriveDir(a)); if (dir.y < -0.25) dir.y = -0.25; dir.y += 0.06; dir.normalize();
+        if (isP) a.yaw = Math.atan2(dir.x, dir.z);
+        this.releaseGrab(a); act.t = act.dur - 0.2;
+        this.damage(b, 8, a, 'neckToss', { speed: CHOKE.throwSpeed });
+        b.vel.copy(dir).multiplyScalar(CHOKE.throwSpeed / b.def.mass); this.startRagdoll(b, 12);
+        const hp = this.chest(b, V());
+        this.fx.shockwaveOriented?.(hp, dir, a.def.style === 'fire' ? 0xff8a30 : 0xe8e2d0, 22, 0.5, 0.75); this.burst(hp, a, 50, 14); this.shakeNear(hp, 0.45);
+        whooshSound(a.def.style === 'fire');
       }
       return;
     }
@@ -1511,7 +1529,7 @@ export class Combat {
     if (!Array.isArray(enemies)) enemies = [enemies];
     for (const [a, role] of [[player, 'attacker'], ...enemies.map(e => [e, 'victim'])]) {
       if (role === 'victim' && a.grabbing !== player) continue;
-      const act = a.action; if (act?.type === 'tackle' && act.mode && act.mode !== 'drive' && a.grabbing) return { role, mode: act.mode, left: Math.max(0, CHOKE.hold - act.holdT), max: CHOKE.hold, charge: act.charge || 0 };
+      const act = a.action; if (act?.type === 'tackle' && act.mode && act.mode !== 'drive' && a.grabbing) return { role, mode: act.mode, thrug: a.key === 'villainC', left: Math.max(0, CHOKE.hold - act.holdT), max: CHOKE.hold, charge: act.charge || 0 };
     }
     return null;
   }

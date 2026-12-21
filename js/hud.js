@@ -38,8 +38,8 @@ export class HUD {
     this.gBar.style.width = (100 * st.left / st.max).toFixed(1) + '%'; this.gBar.style.background = st.left < 1.5 ? '#ff5a3a' : (fire ? '#ff9a40' : '#ffe6a0');
     const ch = st.mode === 'punch'; this.gCh.style.display = ch ? 'block' : 'none'; if (ch) { this.gCh.firstElementChild.style.width = (100 * st.charge).toFixed(0) + '%'; this.gCh.firstElementChild.style.background = fire ? '#ff6a20' : '#fff4c8'; }
     if (st.role === 'victim') { this.gTitle.textContent = 'GRABBED!'; this.gHint.innerHTML = pad ? '<b class="yb">Y</b> counter' : '<b>Z</b> counter'; return; }
-    this.gTitle.textContent = { hold: `CHOKE HOLD  ${st.left.toFixed(1)}s`, punch: 'CHARGING…', spin: 'SPINNING…', slam: 'FACE SLAM!' }[st.mode] || '';
-    this.gHint.innerHTML = st.mode !== 'hold' ? (st.mode === 'punch' ? 'release to punch' : '') : pad ? '<b>A</b> face slam · <b>X</b> charged punch · <b>B</b> spin throw · <b>LS</b> ↑ forward drive' : '<b>Space</b> face slam · <b>X</b> charged punch · <b>E</b> spin throw · <b>W</b> forward drive';
+    this.gTitle.textContent = { hold: `CHOKE HOLD  ${st.left.toFixed(1)}s`, punch: 'CHARGING…', spin: 'SPINNING…', toss: 'TOSSING…', slam: 'FACE SLAM!' }[st.mode] || '';
+    this.gHint.innerHTML = st.mode !== 'hold' ? (st.mode === 'punch' ? 'release to punch' : '') : pad ? `<b>A</b> face slam · <b>X</b> charged punch · <b>B</b> ${st.thrug ? 'toss' : 'spin throw'} · <b>LS</b> ↑ forward drive` : `<b>Space</b> face slam · <b>X</b> charged punch · <b>E</b> ${st.thrug ? 'toss' : 'spin throw'} · <b>W</b> forward drive`;
   }
   // world-anchored Y prompt above the grabber's head (only while they are holding you)
   counter(show, enemy, camera, dt) {
