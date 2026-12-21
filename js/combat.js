@@ -889,6 +889,7 @@ export class Combat {
     this.clearWarn(a); a.vel.multiplyScalar(0.45); a.action = null;
   }
   grab(a, b) {
+    if (!a || !b || a === b) return; // never grab yourself (prey() can hand the ally itself as a target)
     if (b.invulnT > 0 || b.slammedBy) return;
     const thrugCounter = (this.isEnemyThrug(b) || this.isTigerFoe(b)) && Math.random() < C_GRAB_COUNTER.chance;
     const rel = t1.copy(a.vel).sub(b.vel).length();
@@ -1904,6 +1905,127 @@ export class Combat {
     if (ok) { if (ai !== this.ally) this.coord.lastAtk = this.wt; this.coord.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: ai.key, type }); if (this.coord.starts.length > 80) this.coord.starts.shift(); }
     return ok;
   }
+
+  // ---- Black Feud AI (Ben t293u): double sprint + street-corner steering + lightning-dash fallback ----
+  // Any AI-controlled Black Feud (ally, or an enemy Black Feud if one is ever spawned). Player Black Feud untouched.
+  bfAi(h) { return !!(h && h.key === 'blackFeud' && h !== this.player && h.isPlayer !== true); }
+  bfSolid(x, z, r = 1.0) { const c = this.city; return c.heightAt(x, z, r) > c.groundAt(x, z) + 1.5; } // a building (pavement / kerbs are only 0.15-0.3 m)
+  bfClear(ax, az, bx, bz, r = 1.0) { // straight ground line free of buildings
+    const L = Math.hypot(bx - ax, bz - az), n = Math.max(1, Math.ceil(L / 1.5));
+    for (let i = 0; i <= n; i++) { const t = i / n; if (this.bfSolid(ax + (bx - ax) * t, az + (bz - az) * t, r)) return false; }
+    return true;
+  }
+  bfSteerDir(h, inp, dx, dz) { // make the AI run along world direction (dx, dz)
+    const c = h.aiCam; if (!c) return; const l = Math.hypot(dx, dz) || 1; dx /= l; dz /= l;
+    c.flatForward.set(dx, 0, dz); c.right.set(-dz, 0, dx); c.forward.set(dx, 0, dz); c.yawFacing = Math.atan2(dx, dz);
+    inp.moveX = 0; inp.moveY = 1;
+  }
+  bfDoubleSprint(h, inp, dt, chasing) {
+    if (!chasing || h.state !== 'ground' || h.action) { h._bfSpT = 0; return; }
+    if (!h.superSprint) { inp.superPressed = true; h._bfSpT = 0; return; } // first press: super sprint
+    if (h.doubleSprint) { if (inp.superPressed) inp.superPressed = false; return; } // never a third press (that would stop him)
+    h._bfSpT = (h._bfSpT || 0) + dt;
+    inp.superPressed = h._bfSpT >= 0.15; if (inp.superPressed) h._bfSpT = 0; // second press a beat later: double sprint
+  }
+  bfLightningDash(h, N, tx, tz) { // lightning-burst blink onto the open street past the blocking building, toward the target
+    const hx = h.pos.x, hz = h.pos.z, d0 = Math.hypot(tx - hx, tz - hz);
+    let best = null;
+    for (let a = 0; a < 32; a++) { const ang = a / 32 * Math.PI * 2, ux = Math.sin(ang), uz = Math.cos(ang);
+      for (let rr = 8; rr <= 90; rr += 3) { const x = hx + ux * rr, z = hz + uz * rr;
+        if (this.bfSolid(x, z, 1.6)) continue;
+        const dt = Math.hypot(tx - x, tz - z); if (dt > d0 - 6) continue; // must get meaningfully closer
+        const los = this.bfClear(x, z, tx, tz, 1.0);
+        const score = dt + (los ? 0 : 25) + rr * 0.15;
+        if (!best || score < best.score) best = { x, z, score, los };
+      } }
+    if (!best) { // wedged: take any clear spot that is closer
+      for (let a = 0; a < 32 && !best; a++) { const ang = a / 32 * Math.PI * 2; for (let rr = 6; rr <= 60; rr += 3) { const x = hx + Math.sin(ang) * rr, z = hz + Math.cos(ang) * rr;
+        if (!this.bfSolid(x, z, 1.6) && Math.hypot(tx - x, tz - z) < d0 - 2) { best = { x, z }; break; } } } }
+    if (!best) return false;
+    const from = h.pos.clone();
+    h.pos.x = best.x; h.pos.z = best.z; h.pos.y = this.city.groundAt(best.x, best.z); h.state = 'ground';
+    const dx = tx - best.x, dz = tz - best.z, dl = Math.hypot(dx, dz) || 1, sp = Math.max(30, Math.hypot(h.vel.x, h.vel.z));
+    h.vel.set(dx / dl * sp, 0, dz / dl * sp); h.yaw = Math.atan2(dx, dz);
+    // red lightning flash at both ends of the burst
+    for (const p of [from, h.pos]) { this.fx.shockwave(p.clone().setY(p.y + 0.3), 0xff2018, 12); this.fx.dustBurst(p, 30, 12); }
+    h.boomKick = Math.max(h.boomKick || 0, 0.4);
+    h.bfDashes = (h.bfDashes || 0) + 1; N.dashes = (N.dashes || 0) + 1; N.lastDash = this.t;
+    N.wp = null; N.path = []; N.stuckT = 0; N.px = null; N.noProg = false; N.bestD = Infinity; N.farT = 0; N.cool = 0.6;
+    return true;
+  }
+  bfRoute(sx, sz, tx, tz) { // visibility graph: start, target and the street corners of nearby buildings; Dijkstra; returns waypoints after the start
+    const M = 3.0, R = 170, nodes = [{ x: sx, z: sz }, { x: tx, z: tz }], boxes = [];
+    const mx = (sx + tx) / 2, mz = (sz + tz) / 2;
+    for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) for (const b of this.city.boxesNear(mx + dx * 80, mz + dz * 80)) if (!boxes.includes(b)) boxes.push(b);
+    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) { for (const b of this.city.boxesNear(sx + dx * 80, sz + dz * 80)) if (!boxes.includes(b)) boxes.push(b); }
+    for (const b of boxes) {
+      if (b.top < this.city.groundAt(b.minX - 2, b.minZ - 2) + 1.5) continue; // pavement slabs are walkable
+      const ccx = (b.minX + b.maxX) / 2, ccz = (b.minZ + b.maxZ) / 2;
+      if (Math.hypot(ccx - mx, ccz - mz) > R) continue;
+      for (const [cx, cz] of [[b.minX - M, b.minZ - M], [b.minX - M, b.maxZ + M], [b.maxX + M, b.minZ - M], [b.maxX + M, b.maxZ + M]]) {
+        if (this.bfSolid(cx, cz, 0.9)) continue;
+        if (nodes.some(n => Math.hypot(n.x - cx, n.z - cz) < 1.5)) continue;
+        nodes.push({ x: cx, z: cz });
+      }
+    }
+    const n = nodes.length, dist = new Array(n).fill(Infinity), prev = new Array(n).fill(-1), done = new Array(n).fill(false);
+    dist[0] = 0;
+    for (let it = 0; it < n; it++) {
+      let u = -1; for (let i = 0; i < n; i++) if (!done[i] && (u < 0 || dist[i] < dist[u])) u = i;
+      if (u < 0 || dist[u] === Infinity || u === 1) break;
+      done[u] = true;
+      for (let v = 0; v < n; v++) { if (done[v] || v === u) continue;
+        const w = Math.hypot(nodes[v].x - nodes[u].x, nodes[v].z - nodes[u].z); if (dist[u] + w >= dist[v]) continue;
+        if (!this.bfClear(nodes[u].x, nodes[u].z, nodes[v].x, nodes[v].z, 0.8)) continue;
+        dist[v] = dist[u] + w; prev[v] = u; }
+    }
+    if (prev[1] < 0) return [];
+    const out = []; for (let v = 1; v !== 0 && v >= 0; v = prev[v]) out.push(nodes[v]);
+    out.reverse(); if (out.length && Math.hypot(out[out.length - 1].x - tx, out[out.length - 1].z - tz) < 0.01) out.pop();
+    return out;
+  }
+  bfNavigate(dt, h, inp, target) {
+    if (!this.bfAi(h) || !target || !inp) return inp;
+    const N = h._bfNav || (h._bfNav = { wp: null, path: [], pathT: -9, stuckT: 0, progT: 0, px: null, pz: null, bestD: Infinity, cool: 0, side: 0 });
+    N.cool = Math.max(0, (N.cool || 0) - dt);
+    const hx = h.pos.x, hz = h.pos.z, tx = target.pos.x, tz = target.pos.z, D = Math.hypot(tx - hx, tz - hz);
+    const moving = (inp.moveY || 0) > 0.2 && h.state === 'ground' && !h.action;
+    const grounded = h.state === 'ground';
+    this.bfDoubleSprint(h, inp, dt, moving && D > 14);
+    if (!grounded || h.action || h.ko) { N.wp = null; return inp; }
+    const los = this.bfClear(hx, hz, tx, tz, 1.0);
+    if (los || D < 6) { N.wp = null; N.stuckT = 0; N.px = null; N.noProg = false; N.bestD = Infinity; N.farT = 0; N.side = 0; return inp; }
+    if (!moving && Math.hypot(h.vel.x, h.vel.z) < 3) { N.stuckT = 0; return inp; } // standing / fighting: not stuck
+    // blocked: shortest way round the buildings over a visibility graph of street corners
+    let wp = N.wp;
+    if (wp && Math.hypot(wp.x - hx, wp.z - hz) < 2.5) { N.path.shift(); wp = N.wp = N.path[0] || null; }
+    if (wp && (!this.bfClear(hx, hz, wp.x, wp.z, 0.7) || this.t - N.pathT > 1.0 || Math.hypot(tx - N.tx, tz - N.tz) > 12)) wp = null;
+    if (!wp) {
+      N.path = this.bfRoute(hx, hz, tx, tz); N.pathT = this.t; N.tx = tx; N.tz = tz;
+      wp = N.wp = N.path[0] || null;
+      if (!wp) { // no route found: slide sideways along whichever side is clearer
+        const fx = (tx - hx) / (D || 1), fz = (tz - hz) / (D || 1);
+        const sideClear = (sd) => { let k = 0; for (let q = 2; q <= 16; q += 2) { if (this.bfSolid(hx - fz * sd * q, hz + fx * sd * q, 1.0)) break; k = q; } return k; };
+        if (!N.side) N.side = sideClear(1) >= sideClear(-1) ? 1 : -1;
+        wp = { x: hx + fx * 4 - fz * N.side * 12, z: hz + fz * 4 + fx * N.side * 12 };
+      }
+    }
+    this.bfSteerDir(h, inp, wp.x - hx, wp.z - hz);
+    h.bfSteered = (h.bfSteered || 0) + 1;
+    // stuck check: progress toward the target (straight-line distance) over ~1 s while blocked
+    // net displacement over a 1 s window: running round a corner covers far more than 12 m/s, jittering on the spot does not
+    if (N.px === null || N.px === undefined) { N.px = hx; N.pz = hz; N.winT = 0; }
+    N.winT += dt;
+    if (N.winT >= 1.0) { N.noProg = Math.hypot(hx - N.px, hz - N.pz) < 12; N.px = hx; N.pz = hz; N.winT = 0; if (N.noProg) N.stuckT = 1.0; else N.stuckT = 0; }
+    // or circling without getting closer: straight-line distance to the target not improved for ~2 s while blocked
+    N.farT = (N.farT || 0) + dt;
+    if (D < N.bestD - 3) { N.bestD = D; N.farT = 0; }
+    const hs = Math.hypot(h.vel.x, h.vel.z);
+    if (hs < 4) N.slowT = (N.slowT || 0) + dt; else N.slowT = 0; // wedged against a wall
+    if (N.cool <= 0 && (N.stuckT >= 1.0 || N.slowT >= 0.8 || N.farT >= 2.0)) this.bfLightningDash(h, N, tx, tz);
+    return inp;
+  }
+
   // the target is flying / running away from `a` (its velocity points away from a): used for the pursuit tweaks (PURSUIT)
   fleeing(a, v) {
     const sp = v.vel.length(); if (sp < PURSUIT.fleeMin || this.pursuitOff || v.ragdoll || v.knockT > 0 || v.grabbedBy || v.legGrabbedBy || v.slammedBy) return false; // (thrown / knocked back isn't fleeing) // (pursuitOff: tests compare with the old chase)
@@ -2030,6 +2152,7 @@ export class Combat {
       } else if (Math.random() > 0.82) B.mode = B.mode === 'rush' ? 'circle' : 'rush';
       // (villains have no beams / roar; Tiger / Centurion allies already handled blast above)
     }
+    if (this.bfAi(ai) && ai !== this.ally) this.bfNavigate(dt, ai, inp, player); // enemy Black Feud (if spawned): double sprint + corner steering
     return inp;
   }
 
@@ -2169,6 +2292,7 @@ export class Combat {
       inp.moveY = 1; inp.boost = d > 5 ? 1 : 0;
       if (!ally.superSprint && fd > 36 && !ally.action) inp.superPressed = true;
     }
+    if (this.bfAi(ally)) this.bfNavigate(dt, ally, inp, grabber);
     if (dir.lengthSq() > 1e-6) ally.aim.copy(dir);
 
     if (!ally.action && !ally.ko && !ally.ragdoll && !ally.grabbedBy && !ally.legGrabbedBy) {
@@ -2233,6 +2357,7 @@ export class Combat {
       inp.moveY = d > stop ? 1 : 0; inp.boost = d > (foe ? 20 : L.boostFar) ? 1 : 0;
       if (player.state !== 'ground' && ally.state === 'ground' && typeof ally.forceFly === 'function') ally.forceFly();
       if (ally.def.noFly && ally.state === 'fly') inp.descend = 1;
+      if (this.bfAi(ally)) this.bfNavigate(dt, ally, inp, player); // ally Black Feud heading back to the player: double sprint + corner steering
       return inp;
     }
     // run the villain AI against the chosen foe (no 1.2 s telegraph: ally.playable or !villain)
@@ -2242,6 +2367,7 @@ export class Combat {
     this.allyFoe = foe;
     const inp = this.aiInput(dt, ally, foe);
     this.player = was; this.allyFoe = null;
+    if (this.bfAi(ally)) this.bfNavigate(dt, ally, inp, foe); // ally Black Feud: double sprint + corner steering
     return inp;
   }
 
