@@ -115,7 +115,7 @@ export const TACKLE = { assistCone: 0.5, assistRange: 220, lockTurn: 16, assistT
 export const CHOKE = { hold: 5, chargeT: 1.0, spinT: 0.85, spinTurns: 1.5, throwSpeed: 220, driveStick: 0.6 };
 // Thrug (villainC) neck-hold toss (Ben): instead of the spin throw, he keeps hold of the neck and flicks the victim
 // away with one arm. dur = s from the B press to the release; the launch is the spin throw's (throwSpeed, damage, ragdoll).
-export const NECK_TOSS = { dur: 0.36 };
+export const NECK_TOSS = { dur: 0.36, up: 0.14 }; // up: slight upward arc on the sideways launch
 // Centurion eye beam (player only): charge-up, sustained beam while RT is held, push + tumble scaled by beam time
 export const EYE = { charge: 0.16, min: 0.35, max: 1.8, dps: 24, range: 300, hitR: 1.6, snap: 0.9 };
 // Tiger roar beam: a fire beam from the mouth that uses exactly the eye beam's aim, march, hit test (hitR), damage and push; Tiger keeps his
@@ -1093,9 +1093,8 @@ export class Combat {
     }
     if (act.mode === 'toss') { // Thrug: still facing the victim, one-arm flick, let go near the end of the flick
       act.tossT += dt; const u = act.tossT / NECK_TOSS.dur; // real time: the lazy flick reads the same for enemy Thrug (his other grab actions run 3x)
-      if (u >= 1) { // let go: same launch as the spin throw (direction, speed, damage, ragdoll, effects)
-        const dir = (isP ? this.camFwd.clone() : this.aiDriveDir(a)); if (dir.y < -0.25) dir.y = -0.25; dir.y += 0.06; dir.normalize();
-        if (isP) a.yaw = Math.atan2(dir.x, dir.z);
+      if (u >= 1) { // let go: to Thrug's right, where his straight right arm ends the swing (Ben); same speed, damage, ragdoll, effects as the spin throw
+        const dir = V(-Math.cos(a.yaw), 0, Math.sin(a.yaw)); dir.y = NECK_TOSS.up; dir.normalize(); // his right + slight upward arc; body keeps facing forward
         this.releaseGrab(a); act.t = act.dur - 0.2;
         this.damage(b, 8, a, 'neckToss', { speed: CHOKE.throwSpeed });
         b.vel.copy(dir).multiplyScalar(CHOKE.throwSpeed / b.def.mass); this.startRagdoll(b, 12);

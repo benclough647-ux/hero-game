@@ -682,6 +682,7 @@ function buildHands(B, scene, A, k) {
   return { sides, v2, w: { fist: 0, open: 0, knife: 0, relaxed: 1, claw: 0, spread: 0, villainC: 0 }, q: { prox: 0, dist: 0, spread: 0, thumb: 0, wrist: 0 } };
 }
 
+const NECK_TOSS_DUR = 0.36; // matches NECK_TOSS.dur in combat.js (kept local to avoid an import cycle)
 export class Hero {
   static legacyRun = typeof location !== "undefined" && /[?&]oldrun\b/.test(location.search); // ?oldrun: the pre-t164u retargeted run clip (review / revert)
   static bodyShapeHooks = {}; // key -> { morphs, bones } for a later Thrug-only body shape; empty until dropped in
@@ -1255,11 +1256,12 @@ export class Hero {
       let grip = thrug
         ? _c1.copy(F).multiplyScalar(spin ? 1.0 : 1.08).addScaledVector(U, spin ? 0.28 : 0.78).addScaledVector(Rt, 0.06)
         : _c1.copy(F).multiplyScalar(spin ? 0.95 : 0.9).addScaledVector(U, spin ? 0.22 : 0.55).addScaledVector(Rt, 0.04);
-      if (toss) { // neck-hold toss: a small, lazy draw back (wind), then a short outward flick that ends with the arm straight out ahead
-        const u = Math.min(1, (act.tossT || 0) / 0.36), W = 0.4, sm = x => x * x * (3 - 2 * x);
-        const hold = [1.08, 0.78], back = [0.82, 0.92], flick = [1.3, 0.12];
-        const k = u < W ? sm(u / W) : sm((u - W) / (1 - W)), [a0, b0] = u < W ? hold : back, [a1, b1] = u < W ? back : flick;
-        grip = _c1.copy(F).multiplyScalar(a0 + (a1 - a0) * k).addScaledVector(U, b0 + (b1 - b0) * k).addScaledVector(Rt, 0.06 + (u < W ? 0 : 0.1 * k));
+      if (toss) { // neck-hold side toss (Ben): the straight right arm keeps the victim by the neck in front, gathers slightly across the body,
+        // then the straight arm swings out to Thrug's right; the victim leaves along that right-hand direction.
+        const u = Math.min(1, (act.tossT || 0) / NECK_TOSS_DUR), W = 0.38, sm = x => x * x * (3 - 2 * x);
+        const hold = [1.08, 0.06, 0.78], gather = [0.98, -0.22, 0.72], side = [0.12, 1.3, 0.22]; // [forward, right, up]
+        const k = u < W ? sm(u / W) : sm((u - W) / (1 - W)), a0 = u < W ? hold : gather, a1 = u < W ? gather : side;
+        grip = _c1.copy(F).multiplyScalar(a0[0] + (a1[0] - a0[0]) * k).addScaledVector(Rt, a0[1] + (a1[1] - a0[1]) * k).addScaledVector(U, a0[2] + (a1[2] - a0[2]) * k);
       }
       this.aimBone(B('upper_arm.R'), grip, att); this.aimBone(B('forearm.R'), grip, att); this.aimBone(B('hand.R'), grip, att * 0.8);
       // free arm (left): elbow back, fist cocked by the shoulder; charges further back; then the strike.
