@@ -34,6 +34,13 @@ export const DODGE = { cd: 0.6, dist: 12, dur: 0.15, iframes: 0.3, slowT: 1.75, 
 // choke grab, A: super-fast face-first slam into the ground. Lift `lift` m, then dive at base speed accelerating at `accel`
 // (impact speed = sqrt(base^2 + 2*accel*height) + carried speed); crater / dust / damage scale with that momentum.
 export const SLAM = { windup: 0.12, lift: 3, base: 120, accel: 2600, maxSpeed: 520, dmg0: 62, dmgK: 0.09, dmgMax: 110, down: 2.4, dustK: 0.7, angle: 0.18 };
+// AI minimum combat height (Ben t299u): flying allies / enemies fighting near the ground keep at least `h` m above the
+// surface under them (street, or the roof they are over) instead of diving / scraping into it. `near` m: the band above the
+// floor where downward dive aim is flattened. Knockback, ragdolls, slams and intentional landings are not held up.
+export const AI_MIN_H = { h: 5, near: 3 };
+// AI pursuit of Black Feud (Ben t299u): allies / enemies fighting Black Feud drop to the street and chase him with grounded super sprint
+// (full flight boost if he is off the ground, e.g. knocked up).
+export const BF_CHASE = { startD: 7, boostD: 12 };
 // villain coordination: only one villain may be grabbing / tackling / leg-grabbing at a time; attacks staggered by `gap` s;
 // the 'lead' role (rushes in) swaps every lead0..lead1 s while the other circles wider
 export const VILLAIN_AI = { gap: 0.4, lead0: 4, lead1: 7, supportDist: 24, sep: 7 };
@@ -477,7 +484,7 @@ export class Combat {
     if (tgt) { // home in; villains snap to the player's current position (strong tracking), the player still leads a moving target
       const to = this.chest(tgt, t1).sub(this.chest(a, t2)); const d = to.length();
       if (a === this.player) to.addScaledVector(tgt.vel, clamp(d / D.speed, 0, 0.4) * D.lead);
-      const dl = to.length(); if (dl > 1e-3) { to.divideScalar(dl); if (act.soft && a === this.player) a.aim.lerp(to, Math.min(1, dt * D.softTurn)).normalize(); else a.aim.copy(to); this.swatLevel(a); }
+      const dl = to.length(); if (dl > 1e-3) { to.divideScalar(dl); if (act.soft && a === this.player) a.aim.lerp(to, Math.min(1, dt * D.softTurn)).normalize(); else a.aim.copy(to); this.swatLevel(a); this.aiLevelDive(a); }
       if (d < D.stop + 0.3) ds.left = 0; else { ds.cap = (d - D.stop) / dt; ds.left = Math.min(D.max - ds.trav, d - D.stop); } // range budget (no teleport)
     } else ds.cap = Math.max(0, ds.left) / dt;
     const fire = a.def.style === 'fire', P = fire ? this.fx.fire : this.fx.spark, c0 = fire ? this.cFire0 : this.cGold0, c1 = fire ? this.cFire1 : this.cGold1;
@@ -705,7 +712,55 @@ export class Combat {
       if (h.slammedBy) this.slamCarry(h.slammedBy, h);
     }
     setWorldSfx(false);
+    for (const h of all) if (h !== player) this.aiKeepHeight(h, h === this.ally ? dt : wdt);
     this.warningState(this.cam?.cam);
+  }
+  // ---------- AI minimum combat height / Black Feud chase (Ben t299u) ----------
+  // a computer-controlled ally or enemy that flies (not the player, not Black Feud / SWAT / ground-only fighters)
+  isAiFlyer(h) {
+    if (!h || h === this.player || h.disposed || h.parked || h.def.noFly || h.def.swat || h.groundOnly) return false;
+    return h === this.ally || (this.enemies || []).includes(h);
+  }
+  // the surface under h: the roof if it is over one (at / above its top), else the street
+  aiSurface(h) {
+    const g = this.city.groundAt(h.pos.x, h.pos.z), top = this.city.heightAt(h.pos.x, h.pos.z, 0);
+    return top > g + 1.5 && h.pos.y >= top - 1.2 ? top : g;
+  }
+  // actively fighting in the air under its own control (not knocked back / ragdolled / held / slamming / landing on purpose)
+  aiCombatAir(h) {
+    if (!this.isAiFlyer(h) || h.state !== 'fly' || h.ko || h.ragdoll || h.knockT > 0) return false;
+    if (h.grabbedBy || h.legGrabbedBy || h.slammedBy || h.grabbing || h.legGrabbing) return false;
+    const act = h.action; if (act && (act.mode === 'slam' || act.slam || act.toss)) return false;
+    const B = this.brainOf(h);
+    if (B.bfChase) return false; // dropping to the street to chase Black Feud on foot
+    if ((B.flyHold ?? 0) <= 0 && !B.rescue) return false; // intentional landing (target down / grounded and close)
+    return true;
+  }
+  aiLevelDive(h) { // flatten a steep downward punch / tackle aim when the AI flyer is close to the ground
+    if (!h || h.aim.y >= -0.1 || !this.aiCombatAir(h)) return;
+    const agl = h.pos.y - this.aiSurface(h);
+    if (agl > AI_MIN_H.h + AI_MIN_H.near) return;
+    h.aim.y = Math.max(h.aim.y, -0.1); if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize();
+  }
+  // reach from the combat-height floor: an AI flyer held ~5 m up can still punch / grab / tackle / leg-grab a target on
+  // the street below it. Only the vertical gap to a LOWER target is discounted (by up to the floor height); horizontal reach is unchanged.
+  aiReachDist(a, b, d) {
+    if (!b || !this.isAiFlyer(a) || a.state !== 'fly' || a.ragdoll) return d;
+    const ca = this.chest(a, t6), cb = this.chest(b, t7);
+    const dy = ca.y - cb.y; if (dy <= 1.0) return d;
+    const surf = this.aiSurface(a); if (a.pos.y - surf > AI_MIN_H.h + 1.5) return d; // only while held near the floor
+    const horiz = Math.hypot(ca.x - cb.x, ca.z - cb.z);
+    return Math.min(d, Math.hypot(horiz, Math.max(0, dy - AI_MIN_H.h)));
+  }
+  aiKeepHeight(h, dt) { // hold the minimum combat height: lift back up smoothly, never sink below it
+    if (this.isAiFlyer(h) && this.brainOf(h).bfChase && h.state === 'fly' && !h.ragdoll && !h.ko && !h.grabbedBy && !h.legGrabbedBy
+      && h.pos.y - this.city.groundAt(h.pos.x, h.pos.z) < 1.0) { h.state = 'ground'; h.pos.y = this.city.groundAt(h.pos.x, h.pos.z); if (h.vel.y < 0) h.vel.y = 0; } // chasing Black Feud: down on the street -> on foot (so super sprint can start)
+    if (!this.aiCombatAir(h)) return;
+    const minY = this.aiSurface(h) + AI_MIN_H.h;
+    if (h.pos.y >= minY) return;
+    h.pos.y = minY; // a dive (punch lunge / tackle) that would sink below the floor is caught here
+    if (h.vel.y < 0) h.vel.y = 0; // stop the dive at the floor (still free to fly up / level)
+    h.rig?.root?.position?.copy(h.pos);
   }
   foeFor(P) {
     const act = P.action;
@@ -762,6 +817,7 @@ export class Combat {
         const tti = Math.min(away ? PURSUIT.tackleLead : TACKLE.lead, dist / Math.max(a.mv.tackleSpeed, a.vel.length(), 1));
         const to = tc.addScaledVector(act.target.vel, tti).sub(ac).normalize();
         if (!act.soft || to.dot(a.aim) > TACKLE.assistMinDot) { a.aim.lerp(to, 1 - Math.exp(-dt * (act.soft ? TACKLE.assistTurn : TACKLE.lockTurn))).normalize(); act.homing = true; }
+        this.aiLevelDive(a); // AI minimum combat height: no dive into the street at a low target
       }
       for (const v of (a === this.player ? [b, ...this.enemies.filter(e => e !== b)] : [b])) {
         if (a.grabbing || v.ko || v.grabbedBy || (v.ragdoll && a !== this.player)) continue; // the player can snatch a villain out of a ragdoll tumble
@@ -769,6 +825,7 @@ export class Combat {
         const cb = this.chest(v, t2), c1 = this.chest(a, t1), rel = t3.copy(a.vel).sub(v.vel).multiplyScalar(dt), L = rel.length();
         const c0 = t4.copy(c1).sub(rel); let d;
         if (L > 1e-4) { const s = clamp(t1.copy(cb).sub(c0).dot(rel) / (L * L), 0, 1); d = c0.addScaledVector(rel, s).distanceTo(cb); } else d = c1.distanceTo(cb);
+        if (a !== this.player) d = this.aiReachDist(a, v, d);
         if (d < (a === this.player ? TACKLE.playerCatchR : this.fleeing(a, v) ? PURSUIT.behindCatchR : TACKLE.catchR)) {
           if (a !== this.player && act.kind === 'tackle') this.bodyTackle(a, v);
           else this.grab(a, v);
@@ -1521,8 +1578,10 @@ export class Combat {
     if (act.t >= act.dur) a.action = null;
   }
   tryPunch(a, b) {
-    const ca = this.chest(a, t1), cb = this.chest(b, t2), to = t3.copy(cb).sub(ca); const d = to.length();
+    const ca = this.chest(a, t1), cb = this.chest(b, t2), to = t3.copy(cb).sub(ca); let d = to.length();
     const reach = 3.2 + a.def.height * 0.3;
+    if (a !== this.player && this.aiReachDist(a, b, d) <= reach && d > reach) a.aim.copy(to).divideScalar(d || 1); // punching down from the combat-height floor: aim the strike down at the target
+    if (a !== this.player) d = this.aiReachDist(a, b, d);
     if (b.ko || d > reach) return false;
     if (b.dodgeUntil > this.t && b.invulnT > 0) { if (!a.action?.dodgeLogged) { if (a.action) a.action.dodgeLogged = true; this.stats.hits.push({ t: this.t, kind: 'dodged', amount: 0, target: b.key, attacker: a.key }); } return false; } // dodging: whiff
     to.normalize(); if (to.dot(a.aim) < 0.25 && d > 2.2) return false;
@@ -2054,7 +2113,8 @@ export class Combat {
       return inp;
     }
     const me = this.chest(ai, V()), tgt = this.chest(player, V());
-    const to = tgt.clone().sub(me); const d = to.length(); const dir = to.clone().divideScalar(d || 1);
+    const to = tgt.clone().sub(me); const dRaw = to.length(); const dir = to.clone().divideScalar(dRaw || 1);
+    const d = this.aiReachDist(ai, player, dRaw); // attack ranges from the combat-height floor (movement still uses the real gap)
     // pursuit: the player is getting away -> cruise bonus (ramped, not while they super-speed) + steer at the intercept point
     const flee = !player.ko && this.fleeing(ai, player) && !this.aiOff; B.flee = flee;
     ai.chaseMul = (ai.chaseMul || 1) + ((flee && !player.superSpeed ? PURSUIT.bonus : 1) - (ai.chaseMul || 1)) * Math.min(1, dt * 3);
@@ -2069,10 +2129,17 @@ export class Combat {
     }
     // flight decisions: follow the player into the air, land when they land
     const playerAir = player.state !== 'ground' || player.pos.y > 4;
-    if (gf) B.flyHold = 0; // Black Feud is the player: enemies stay on the ground (the descend line below lands any that are still up)
+    // Black Feud chase (Ben t299u): an ally / enemy fighting Black Feud comes down to the street and runs him down with super sprint
+    // (Black Feud never flies, so he counts as grounded whenever he is near the street, even just knocked / jumping into 'air')
+    const bfT = player.key === 'blackFeud' && ai.key !== 'blackFeud' && !ai.def.noFly && !ai.def.swat;
+    const bfGround = bfT && (player.state === 'ground' || !!player.ragdoll || player.pos.y - this.city.groundAt(player.pos.x, player.pos.z) < 3.5);
+    B.bfChase = bfGround;
+    if (bfGround) { B.flyHold = 0; ai.groundOnly = true; } // fight him on foot: grab lunges / neck carries run along the ground (no flying tackle)
+    if (gf || bfGround) B.flyHold = 0; // Black Feud is the player: enemies stay on the ground (the descend line below lands any that are still up); same when chasing Black Feud on the street
     else if (playerAir || fd > 70 || (this.city.heightAt(ai.pos.x + flat.x * 8, ai.pos.z + flat.z * 8) > ai.pos.y + 1 && fd > 12)) B.flyHold = 2.5; else B.flyHold -= dt;
     if (B.flyHold > 0 && ai.state === 'ground' && !ai.action) ai.forceFly();
     if (B.flyHold <= 0 && ai.state === 'fly') { inp.descend = 1; }
+    if (bfGround && ai.state === 'fly') inp.descend = 1;
     // keep fighting distance: the lead approaches / rushes, the support circles wider on its own side
     B.strafeT -= dt; if (B.strafeT < 0) { B.strafe = (Math.random() < 0.7 ? 1 : -1) * (B.i % 2 ? -1 : 1); B.strafeT = 1.5 + Math.random() * 2; }
     B.think -= dt;
@@ -2095,6 +2162,8 @@ export class Combat {
       if (B.flyHold <= 0) { inp.descend = 1; fwd *= 0.5; }
     } else { if (flee) { const cf = t2.set(chase.x - me.x, 0, chase.z - me.z); if (cf.lengthSq() > 1e-4) c.forward.copy(cf.normalize()); else c.forward.copy(flat); } else c.forward.copy(flat); inp.boost = (gf ? d > 7 : d > 30) ? 1 : 0; if (!gf && !ai.superSprint && fd > 60 && !ai.action && Math.random() < dt * 0.8) inp.superPressed = true; } // villains super-sprint too
     inp.moveY = fwd; inp.moveX = side;
+    if (bfT && !bfGround && ai.state === 'fly' && d > BF_CHASE.boostD) inp.boost = 1; // Black Feud off the ground (knocked up): full flight boost
+    if (bfGround && ai.state === 'ground' && !ai.action && !(ai.landT > 0) && !ai.superSprint && fd > BF_CHASE.startD && inp.moveY > 0.05) inp.superPressed = true; // grounded super sprint to keep up with him
     // dodge when the player attacks nearby
     const pa = player.action;
     if (pa && pa.t < 0.12 && !B.dodged && d < 35 && ai.cd.dodge <= 0 && Math.random() < 0.45) {
