@@ -881,7 +881,7 @@ export class Hero {
     if (this.key === 'villainC' && clips.fly_villain3_armsdown) clips.fly_thrug_centurion = buildThrugCenturionFlyClip(clips.fly_villain3_armsdown);
     // clean athletic run + sprint (t164u), keyframed from this rig's bind pose; ?oldrun keeps the old retargeted clip
     if (clips.run && !Hero.legacyRun) {
-      const sc = buildSprintClips(scene, B, clips.run, { armSpread: this.def.sprintArmSpread ?? (this.def.style === 'fire' || this.def.scaleRig ? 11 : 6) });
+      const sc = buildSprintClips(scene, B, clips.run, { armSpread: this.def.sprintArmSpread ?? (this.def.style === 'fire' || this.def.scaleRig ? 11 : 6), straightWrists: this.key === 'villainC' }); // Thrug: straight wrists in run + run_sprint (Ben t295u)
       if (sc) { clips.run = sc.run; clips.run_sprint = sc.run_sprint; }
     }
     const actions = {}, w = {};

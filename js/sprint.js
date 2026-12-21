@@ -69,6 +69,16 @@ export function buildSprintClips(scene, B, oldRun, opts = {}) {
   }
   const kids = { 'thigh.L': 'shin.L', 'shin.L': 'foot.L', 'foot.L': 'toe.L', 'thigh.R': 'shin.R', 'shin.R': 'foot.R', 'foot.R': 'toe.R',
     'upper_arm.L': 'forearm.L', 'forearm.L': 'hand.L', 'upper_arm.R': 'forearm.R', 'forearm.R': 'hand.R' };
+  // Thrug (straightWrists): his knuckle line (wrist -> middle knuckle) does not run along the hand bone's +Y
+  // (~6 deg off on the left, ~22 deg on the right), so aim the hands by the knuckle line instead of +Y.
+  const handAim = {}; // keyed by bone-role name ('hand.L' / 'hand.R'), not by bone object
+  if (opts.straightWrists) for (const sd of ['L', 'R']) {
+    const m = B('middle1.' + sd), h = bones['hand.' + sd];
+    if (m && R.W(m) && m.parent === h) {
+      const L = R.W(h).clone().invert().multiply(R.W(m)); const t = new THREE.Vector3(); L.decompose(t, new THREE.Quaternion(), new THREE.Vector3());
+      if (t.lengthSq() > 1e-8) handAim['hand.' + sd] = t;
+    }
+  }
   const spread = (opts.armSpread ?? 6) * D, track = opts.footTrack ?? 0.72;
   const mkClip = (name, S) => {
     const times = [], Q = {}, hipT = [];
@@ -91,7 +101,7 @@ export function buildSprintClips(scene, B, oldRun, opts = {}) {
       // swing bone n so that its child joint lies along world direction dir
       const aim = (n, dir, extra) => {
         place(n); const k = kids[n];
-        const v = k ? rest[k].t.clone().multiply(rest[n].s) : new THREE.Vector3(0, 1, 0);
+        const v = handAim[n] ? handAim[n].clone().multiply(rest[n].s) : k ? rest[k].t.clone().multiply(rest[n].s) : new THREE.Vector3(0, 1, 0);
         const cur = v.clone().applyQuaternion(Wq[n]).normalize();
         let q = new THREE.Quaternion().setFromUnitVectors(cur, dir.clone().normalize());
         if (extra) q = extra.clone().multiply(q);
@@ -161,7 +171,8 @@ export function buildSprintClips(scene, B, oldRun, opts = {}) {
         const fa = ua.clone().applyAxisAngle(LF, -el);
         fa.addScaledVector(LF, -s * 0.12 * front); // hand comes a touch toward the midline in front, never across it
         aim('forearm.' + sd, fa);
-        aim('hand.' + sd, fa.clone().applyAxisAngle(LF, 0.15).addScaledVector(LF, -s * 0.05));
+        if (opts.straightWrists) aim('hand.' + sd, fa); // Thrug: fist in line with the forearm (no added droop)
+        else aim('hand.' + sd, fa.clone().applyAxisAngle(LF, 0.15).addScaledVector(LF, -s * 0.05));
       }
       // locals
       for (const n of names) {
