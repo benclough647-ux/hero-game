@@ -998,6 +998,7 @@ export class Hero {
     const BQ = A.boneBase || (A.boneBase = A.bones.map(b => ({ b, base: b.quaternion.clone(), last: new THREE.Quaternion(NaN, NaN, NaN, NaN) })));
     if (!Hero.debugOld) for (const e of BQ) { if (e.b.quaternion.equals(e.last)) e.b.quaternion.copy(e.base); else e.base.copy(e.b.quaternion); } // Hero.debugOld: tests reproduce the old bugs
     if (A.rag) this.ragdollJoints(dt, A.rag);
+    this.tigerSprintArmPose(dt, rd, act);
     this.capeFlutter(dt, rd);
     if (A.beamAct && A.beamW > 0.01) this.trackHead(A.beamW * (act?.beam && act.t < A.beamLoop[0] ? 0.2 : 1)); // light tracking during the wind-up so the head can rear back
     if (this.eyeGlowMat) { const gl = this.eyeGlow || 0; this.eyeGlowMat.opacity = Math.min(1, gl * 1.2); for (const m of this.eyeGlows) m.scale.setScalar(0.01 + this.glowSize * gl * (0.85 + 0.15 * Math.sin(this.t * 40))); }
@@ -1029,6 +1030,26 @@ export class Hero {
         for (const m of A.lod1) if (!m.userData.forceHidden && !m.userData.keepVisible) m.visible = low;
       }
     }
+  }
+  // Temper Tiger grounded super sprint (Ben t307u): legs keep the new run_sprint cycle, the arms take his flying pose
+  // (both arms swept back, open palms) from his fly_fast clip, eased in/out. Other characters untouched.
+  tigerSprintArmPose(dt, rd, act) {
+    if (this.key !== 'tiger' || !this.anim) return;
+    const A = this.anim;
+    const want = this.superSprint && this.state === 'ground' && !rd && !act && !this.grabbedBy ? 1 : 0;
+    this.tigerArmW = (this.tigerArmW || 0) + (want - (this.tigerArmW || 0)) * Math.min(1, dt * 9);
+    if (this.tigerArmW < 1e-3) { this.tigerArmW = 0; return; }
+    if (!A.tigerFlyArms) {
+      const clip = A.actions.fly_fast?.getClip() || A.actions.fly_boost?.getClip(); if (!clip) return;
+      A.tigerFlyArms = [];
+      for (const tr of clip.tracks) {
+        if (!tr.name.endsWith('.quaternion')) continue;
+        const node = tr.name.slice(0, -'.quaternion'.length);
+        if (!/^(shoulder|upper_arm|forearm|hand)[LR]$/.test(node)) continue;
+        const b = A.B(node); if (b) A.tigerFlyArms.push({ b, q: new THREE.Quaternion().fromArray(tr.values, 0).normalize() });
+      }
+    }
+    for (const e of A.tigerFlyArms) e.b.quaternion.slerp(e.q, this.tigerArmW);
   }
   // Superman punch pose (world-space aims, so it works at any body pitch): punching fist driven forward along the aim,
   // other arm swept back by the hip, legs together trailing behind, head up toward the target
@@ -1087,6 +1108,7 @@ export class Hero {
     else if (this.grabbedBy) want = 'claw';               // clawing at the choking arm
     else if (strike || this.grabbing || this.holdW > 0.3) want = 'fist';
     else if (act && act.beam) want = fire ? 'claw' : 'fist';
+    else if (fire && this.superSprint && this.state === 'ground' && (this.tigerArmW || 0) > 0.05) want = 'open'; // Tiger super sprint: open thruster palms like in flight (Ben t307u)
     else if (this.state === 'fly') want = fire ? 'open' : (fast > 0.35 ? (this.def.flyHand || 'knife') : H.v2 ? 'fist' : 'relaxed'); // v2 hands: blade in flight, fist when hovering
     else if (this.state === 'air') want = fire || H.v2 ? 'fist' : 'relaxed'; // jumping / falling: Tiger keeps his fists (open palms only while flying); v2 hands (Centurion, villains) clench
     else want = fire || H.v2 ? 'fist' : 'relaxed';
@@ -1812,7 +1834,8 @@ export class Hero {
     const yel = new THREE.Color(3.2, 1.5, 0.3), red = new THREE.Color(2.0, 0.25, 0.03), wht = new THREE.Color(3.4, 2.8, 1.8);
     if (!this.useGLB && r.head && Math.random() < 0.5) { r.head.localToWorld(w.set(0, 0.2, 0)); fx.emit(w, v.set(0, 3, 0).add(this.vel), 0.25, yel, red); }
     if (this.charge > 0) for (const h of [...r.hands, ...r.feet]) { h.getWorldPosition(w); fx.emit(w, v.set((Math.random() - .5) * 3, 2 + Math.random() * 3, (Math.random() - .5) * 3), 0.35, yel, red); }
-    const jet = !this.ragdoll && (fly || (this.state === 'air' && this.vel.y > 6));
+    const tigerRunJet = this.key === 'tiger' && this.superSprint && this.state === 'ground' && !this.action; // Ben t307u: hand propulsion flames while super sprinting on the ground
+    const jet = !this.ragdoll && (fly || (this.state === 'air' && this.vel.y > 6) || tigerRunJet);
     // jet intensity: rises continuously with speed, peaks hard on the sonic boom / super speed, gentle flicker when hovering
     const sp = this.vel.length(), spN = sp / this.def.flyBoost;
     const want = jet ? 0.22 + 0.78 * Math.min(1, spN) + 0.5 * THREE.MathUtils.clamp(spN - 1, 0, 1.5) + (this.superSpeed ? 0.6 : 0) + 1.2 * (this.jetKick || 0) : 0;
@@ -1840,13 +1863,22 @@ export class Hero {
     // after the mixer + procedural layers (fireFx runs after animateSkin)
     if (src && this.anim?.hand) for (const sd of ['R', 'L']) { const S = this.anim.hand.sides[sd]; S.jet.position.lerpVectors(S.fistPos, S.palmPos, Math.min(1, (this.handOpen || 0) * 1.25)); }
     if (this.jetGroup) { this.jetGroup.position.copy(this.pos); this.jetGroup.visible = this.visibleFlag; this.jetGroup.updateMatrixWorld(true); this.jetPts.update(dt, 3); }
+    if (tigerRunJet && I > 0.25 && this.visibleFlag && this.anim?.hand) { // propulsion shockwave rings shed behind the palms (existing oriented-ring FX)
+      this.tigerShockT = (this.tigerShockT ?? 0) - dt;
+      if (this.tigerShockT <= 0) {
+        this.tigerShockT = 0.22;
+        for (const sd of ['R', 'L']) { const S = this.anim.hand.sides[sd]; const p = S.jet.getWorldPosition(new THREE.Vector3());
+          const d = dirs[sd === 'R' ? 0 : 1];
+          this.fx.shockwaveOriented?.(p.clone().addScaledVector(d, 0.9), d, 0xffb070, 3.2, 0.32, 0.55); }
+      }
+    } else this.tigerShockT = 0;
     if (this.jets) {
       const show = this.visibleFlag && (jet || this.charge > 0.05);
       for (const M of [this.jetMat, this.jetCoreMat]) { M.uniforms.t.value = this.t; M.uniforms.heat.value = jet ? I : 0.1; }
       this.jetLen = 0;
       for (let i = 0; i < this.jets.length; i++) {
         const m = this.jets[i], c = this.jetCores[i], a = src ? src[i][0] : anchors[i];
-        if (!show || !a) { m.visible = c.visible = false; continue; }
+        if (!show || !a || (tigerRunJet && i >= 2)) { m.visible = c.visible = false; continue; } // ground super sprint: hand jets only, no boot jets
         a.getWorldPosition(m.position); c.position.copy(m.position); m.visible = c.visible = true;
         m.quaternion.setFromUnitVectors(_jup, jet ? dirs[i] : _jup); c.quaternion.copy(m.quaternion);
         const fl = flick * (0.92 + 0.12 * Math.sin(this.t * 31 + i * 1.7) + 0.06 * Math.random()), foot = i < 2 ? 1 : 0.75;
@@ -1863,6 +1895,7 @@ export class Hero {
     const JD = this.jetDbg; if (JD) JD.n = 0;
     for (let k = 0; k < 4; k++) {
       const h = src ? src[k][0] : anchors[k]; if (!h) continue; h.getWorldPosition(_jp); const d = dirs[k], foot = k < 2 ? 1 : 0.7;
+      if (tigerRunJet && k >= 2) continue; // ground super sprint: no boot flames
       if (JD && k < 2 && src) { const S = this.anim?.hand?.sides[k ? 'L' : 'R']; if (S) { S.palm.getWorldPosition(_jv); JD.palm[k] = _jp.distanceTo(_jv); JD.mesh[k] = this.jets[k].visible ? this.jets[k].position.distanceTo(_jv) : -1; } }
       for (let i = 0; i < n * foot; i++) {
         const s = (12 + 24 * I) * (0.7 + 0.6 * Math.random()), sprd = 1.5 + 1.8 * I, r0 = Math.random(), life = (0.12 + Math.random() * 0.22) * (0.8 + 0.25 * Math.min(2, I));
