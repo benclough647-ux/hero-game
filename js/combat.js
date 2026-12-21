@@ -646,7 +646,7 @@ export class Combat {
       for (const k in h.cd) h.cd[k] = Math.max(0, h.cd[k] - hdt);
       if (h.invulnT > 0) h.invulnT = Math.max(0, h.invulnT - hdt);
       // the punch wind-up holds while the dash is still closing the gap, so the fist lands on arrival
-      if (h.action) { if (!(h.action.dash && h.action.t >= 0.08)) { const at = h.action.type; h.action.t += hdt * (this.isEnemyThrug(h) && (at === 'punch' || at === 'tackle' || at === 'tornado') ? C_ENEMY_SPD.mul : 1); } } // enemy Thrug: attacks play 2x as fast
+      if (h.action) { if (!(h.action.dash && h.action.t >= 0.08)) { const at = h.action.type; h.action.t += hdt * (this.isEnemyThrug(h) && (at === 'punch' || at === 'tackle' || at === 'tornado' || at === 'leggrab') ? C_ENEMY_SPD.mul : 1); } } // enemy Thrug: attacks play 2x as fast (incl. leg-grab giant swing)
       this.maybeMidKnockRecover(h, hdt);
     }
     // grab counter: Y while a villain holds you (player only: A/B and playable/ally Thrug never auto-counter).
@@ -712,7 +712,7 @@ export class Combat {
     if (act.type === 'tornado') { this.tornadoStep(dt, a, b); return; }
     if (act.type === 'counter' && act.rate) act.t += dt * (act.rate - 1); // (sped-up counter: combat.update already added dt)
     if (act.type === 'counter') { if (act.style === 'curl') this.legCounterStep(dt, a, act); else if (act.style === 'spinout') this.spinoutStep(dt, a, act); else this.counterStep(dt, a, b, act); return; }
-    if (act.type === 'leggrab') { if (act.t >= act.dur) { a.action = null; a.legGrabbing = null; } return; }
+    if (act.type === 'leggrab') { if (act.t >= act.dur && !(this.isEnemyThrug(a) && !act.thrown && a.legGrabbing && a.legGrabbing.action?.type !== 'counter')) { a.action = null; a.legGrabbing = null; } return; } // enemy Thrug (2x swing clock): a long frame must not end the grab before the pending fling
     const m = MOVES[act.type] || MOVES.punch;
     if (act.pending || act.telegraph > 0) { this.telegraphStep(dt, a, act); if (act.pending || act.telegraph > 0) return; }
     if (act.swingT !== undefined && !act.pending) act.swingT += dt * (this.isEnemyThrug(a) ? C_ENEMY_SPD.mul : 1); // enemy Thrug: 2x
@@ -1149,7 +1149,7 @@ export class Combat {
     a.endSuper?.(); a.endSprint?.(); a.charge = 0;
     const to = V(v.pos.x - a.pos.x, 0, v.pos.z - a.pos.z); const yaw = to.lengthSq() > 1e-4 ? Math.atan2(to.x, to.z) : a.yaw;
     a.yaw = yaw; a.aim.set(Math.sin(yaw), 0, Math.cos(yaw)); a.vel.set(0, 0, 0);
-    a.action = { type: 'leggrab', t: 0, dur: LEG.dur, rate: 0, thrown: false, victim: v, y0: a.pos.y };
+    a.action = { type: 'leggrab', t: 0, sc: 0, dur: LEG.dur, rate: 0, thrown: false, victim: v, y0: a.pos.y };
     a.legGrabbing = v; v.legGrabbedBy = a; v.state = 'air'; v.legAlpha = -Math.PI + 0.9;
     if (a !== this.player) { this.brainOf(a).legCd = this.isEnemyThrug(a) ? LEG.cd / C_ENEMY_SPD.mul : LEG.cd; for (const e of this.enemies) if (e !== a) { const b2 = this.brainOf(e); b2.legCd = Math.max(b2.legCd, 3); } } this.lastCombat = this.t;
     this.stats.hits.push({ t: this.t, kind: 'legGrab', amount: 0, target: v.key, attacker: a.key });
@@ -1167,19 +1167,27 @@ export class Combat {
     }
     const curling = v.action?.type === 'counter';
     // spin up into a giant swing (slows hard while the victim is curling up to punch)
-    const want = curling ? 0 : LEG.spinMax * THREE.MathUtils.smoothstep(act.t, 0, LEG.spinUp);
-    act.rate += (want - act.rate) * Math.min(1, dt * (curling ? 7 : 5));
-    a.yaw += act.rate * dt; a.aim.set(Math.sin(a.yaw), 0, Math.cos(a.yaw)); a.vel.set(0, 0, 0);
-    if (a.state === 'fly' || a.state === 'air') { a.state = 'fly'; a.pos.y = act.y0; }
-    const k = a.def.height / 1.83, R = V(Math.sin(a.yaw), 0, Math.cos(a.yaw));
-    // victim laid out radially, feet in the grabber's hands: hangs low at first, rises level as the swing speeds up
-    const sf = clamp(act.rate / LEG.spinMax, 0, 1), th = 0.9 + (Math.PI / 2 - 0.9) * sf;
-    const H = a.pos.clone().addScaledVector(R, LEG.armR * k); H.y += LEG.armH * k;
-    const dirB = R.clone().multiplyScalar(Math.sin(th)); dirB.y = -Math.cos(th);
-    const hips = H.addScaledVector(dirB, LEG.leg * v.def.height / 1.83);
-    v.pos.copy(hips); v.pos.y -= v.hipH * v.def.height / 1.83; v.yaw = a.yaw + Math.PI; v.legAlpha = th - Math.PI;
-    v.vel.set(Math.cos(a.yaw), 0, -Math.sin(a.yaw)).multiplyScalar(act.rate * (LEG.armR + LEG.leg));
-    if (!curling && !act.thrown && act.t >= LEG.throwAt) this.legThrow(a, v, act); // no counter in time: fling
+    // Enemy Thrug (leg-grab swing 2x): act.t runs 2x, so integrate the swing in 2 sub-steps per frame. Each sub-step is
+    // exactly one normal frame of swing time, so the spin-up, total rotation and the yaw at the fling match the 1x swing
+    // (the fling direction depends on that yaw); legThrow itself is unchanged (same speed, damage, direction formula).
+    const fast = this.isEnemyThrug(a) && act.sc !== undefined, n = fast ? C_ENEMY_SPD.mul : 1;
+    for (let i = 1; i <= n; i++) {
+      if (fast) act.sc += dt; // enemy Thrug: swing clock adds dt once per sub-step, the same additions as the 1x clock (same float rounding at throwAt)
+      const st = fast ? act.sc : act.t;
+      const want = curling ? 0 : LEG.spinMax * THREE.MathUtils.smoothstep(st, 0, LEG.spinUp);
+      act.rate += (want - act.rate) * Math.min(1, dt * (curling ? 7 : 5));
+      a.yaw += act.rate * dt; a.aim.set(Math.sin(a.yaw), 0, Math.cos(a.yaw)); a.vel.set(0, 0, 0);
+      if (a.state === 'fly' || a.state === 'air') { a.state = 'fly'; a.pos.y = act.y0; }
+      const k = a.def.height / 1.83, R = V(Math.sin(a.yaw), 0, Math.cos(a.yaw));
+      // victim laid out radially, feet in the grabber's hands: hangs low at first, rises level as the swing speeds up
+      const sf = clamp(act.rate / LEG.spinMax, 0, 1), th = 0.9 + (Math.PI / 2 - 0.9) * sf;
+      const H = a.pos.clone().addScaledVector(R, LEG.armR * k); H.y += LEG.armH * k;
+      const dirB = R.clone().multiplyScalar(Math.sin(th)); dirB.y = -Math.cos(th);
+      const hips = H.addScaledVector(dirB, LEG.leg * v.def.height / 1.83);
+      v.pos.copy(hips); v.pos.y -= v.hipH * v.def.height / 1.83; v.yaw = a.yaw + Math.PI; v.legAlpha = th - Math.PI;
+      v.vel.set(Math.cos(a.yaw), 0, -Math.sin(a.yaw)).multiplyScalar(act.rate * (LEG.armR + LEG.leg));
+      if (!curling && !act.thrown && st >= LEG.throwAt) { this.legThrow(a, v, act); break; } // no counter in time: fling
+    }
   }
   // after both poses are evaluated (main.combatFrame): pin the victim's grabbed ankle onto the grabber's palm marker, so the
   // hand visibly holds the leg on every frame of the grab / spin / hang (legSwingStep only places them approximately)
