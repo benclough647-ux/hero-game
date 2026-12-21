@@ -955,7 +955,7 @@ export class Hero {
           tgt.run = run * (1 - s); tgt.run_sprint = run * s;
           acts.run_sprint.time = acts.run.time; acts.run_sprint.setEffectiveTimeScale(acts.run.getEffectiveTimeScale());
         }
-        if (this.superSprint && has('sprint_super') && !(this.def.doubleSprint && has('run_sprint') && !Hero.legacyRun)) { // super sprint (Black Feud keeps the new athletic run_sprint for sprint + double sprint): forward lean + pumping arms, cadence follows speed
+        if (this.superSprint && has('sprint_super') && !(has('run_sprint') && !Hero.legacyRun)) { // grounded super sprint: every character keeps the new athletic run_sprint, like Black Feud (FGD-45); the older sprint_super clip only when ?oldrun is set
           const sr = THREE.MathUtils.clamp((hs - 8) / 18, 0, 1); tgt.idle *= 1 - sr; tgt.run *= 1 - sr; if (tgt.run_sprint) tgt.run_sprint *= 1 - sr; tgt.sprint_super = sr;
           acts.sprint_super.setEffectiveTimeScale(THREE.MathUtils.clamp(hs / 34, 0.8, 1.9));
         }
