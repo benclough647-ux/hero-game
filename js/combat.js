@@ -26,6 +26,9 @@ export const LOCKSW = { dead: 0.3, flick: 0.72, cd: 0.35, ease: 0.6 };
 // flying ram (Ben): fly into a villain at full flight speed (>= minSpeed) without pressing grab: impact boom, and they're
 // carried ahead of your chest along your flight (no hand grip) until you slow down (< stopK x the impact speed), turn
 // more than ~turnDeg away, hit something (wall smash) or maxT runs out; then they're flung on along the carry
+// flying tackle carry height (Ben t345u): victim root Y relative to the attacker's root so the attacker's head and shoulders
+// meet the victim's chest / shoulders (Tiger's look). Characters not listed keep +0.1.
+export const CARRY_DY = { centurion: { drive: -0.45, ram: -0.7 }, villainC: { drive: -0.4, ram: -0.75 }, villainA: { drive: 0.1, ram: -0.3 }, villainB: { drive: 0.1, ram: -0.3 } };
 export const RAM = { minSpeed: 80, aheadDot: 0.5, closeSpeed: 40, r: 2.4, stopK: 0.45, turnDot: 0.64, maxT: 5, minT: 0.1, // Ben t278u: ram carry lasts up to 5 s and no longer ends on a turn / stop
   // lock-on flight: home toward the locked target while approaching (flyAccel alone cannot turn at 300–700 m/s),
   // and a slightly larger swept catch so a top-speed pass cannot tunnel through. No assist when flying away or sideways.
@@ -977,6 +980,11 @@ export class Combat {
     this.shakeNear(a.pos, 0.3 + rel / 400); this.fx.flash(this.chest(b, t2), a.def.style === 'fire' ? 0xff7020 : 0xfff0c0, 30, 0.2);
     this.burst(this.chest(b, V()), a, 30, 10);
   }
+  // victim height above the attacker's root in the flying drive / ram carry (Tiger keeps the original +0.1)
+  carryLift(att, act) {
+    const t = CARRY_DY[att.key]; if (!t) return 0.1;
+    return act.ram ? t.ram : t.drive;
+  }
   carryStep(att, victim) {
     const act = att.action; if (!act) { this.releaseGrab(att); return; }
     if (act.mode === 'slam') return; // placed by faceSlamStep
@@ -987,10 +995,13 @@ export class Combat {
     // with the arms tucked, so their drive (not the ram) sits 0.20 m closer; the others already touch at 0.95.
     let carryOff = 0.95;
     if (!act.ram && (att.key === 'tiger' || att.key === 'villainA' || att.key === 'villainB')) carryOff = 0.75;
-    const target = this.chest(att, t1).addScaledVector(dir, carryOff).setY(att.pos.y + 0.1);
+    // Tackle height (Ben t345u): every flyer hits high at the victim's chest / shoulders like Temper Tiger. Tiger flies near
+    // upright, so his head already meets their shoulders; the others fly flatter (head lower), so the victim is carried lower.
+    const vy = att.pos.y + this.carryLift(att, act);
+    const target = this.chest(att, t1).addScaledVector(dir, carryOff).setY(vy);
     for (let s = 0.4; s <= 1.7; s += 0.3) { // march from the attacker: stop the victim at the first building face
       const q = t3.copy(att.pos).addScaledVector(dir, s); q.y = att.pos.y + 0.9;
-      if (this.city.heightAt(q.x, q.z) > q.y) { target.copy(att.pos).addScaledVector(dir, Math.max(0.3, s - 0.4)).setY(att.pos.y + 0.1); break; }
+      if (this.city.heightAt(q.x, q.z) > q.y) { target.copy(att.pos).addScaledVector(dir, Math.max(0.3, s - 0.4)).setY(vy); break; }
     }
     victim.pos.copy(target); victim.vel.copy(att.vel); victim.yaw = att.yaw + Math.PI; victim.state = 'air';
     // victim's front edge meets a building -> smash
