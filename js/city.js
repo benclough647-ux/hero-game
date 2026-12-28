@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { roadTexture, pavingTexture, grassTexture, worldDetail } from './citytex.js';
+import { roadTexture, pavingTexture, grassTexture, countrysideTexture, worldDetail } from './citytex.js';
 import { facadeMaterial } from './facade.js';
 // Procedural coastal city, GTA-style street detail: textured asphalt with markings/crossings/manholes/drains, raised
 // kerbed pavements with paving slabs, buildings with per-face window layouts (glass / concrete / brick / stucco),
@@ -14,21 +14,61 @@ export const HALF = GRID * BLOCK / 2;
 export const RIVER_I = 30;
 export const RIVER_X0 = -HALF + RIVER_I * BLOCK + ROAD, RIVER_X1 = -HALF + (RIVER_I + 1) * BLOCK;
 export const SW = 2.2, KERB = 0.15; // pavement strip inside the road band, kerb height
-const SAND_E = 15000; // the dunes reach the horizon (fog hides the far edge)
+const SAND_E = 15000; // the terrain reaches the horizon (fog hides the far edge)
+export const OUTER_RING = 480; // sparse outer city edge: from the city square out to HALF + OUTER_RING
+const GRASS_END = 1150;        // grassy countryside until here (distance outside the city square), mountains beyond
 
-// Sand dunes: one flat-colour low-poly height grid over everything outside the city square + the river channel.
-// Ticks are 40 m near the city, growing geometrically towards the horizon; the dunes start flat at street level at the
-// city edge and rise gently (<= ~6 m) further out. groundAt() interpolates the SAME triangles, so feet match the mesh.
+// Outer terrain: one low-poly height grid over everything outside the city square + the river channel (was plain beige
+// sand dunes). Layout by distance d outside the city square:
+//   d < OUTER_RING      flat at street level: sparse outer city edge (wider roads, fewer / lower buildings)
+//   OUTER_RING..~1150   rolling grassy countryside (gentle hills)
+//   beyond              mountainous: ridged ranges, terraced cliff bands / escarpments, rocky cliff faces
+// groundAt() interpolates the SAME triangles, so feet match the mesh.
+const sstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+function hash2(ix, iz) { let n = Math.imul(ix, 374761393) + Math.imul(iz, 668265263) | 0; n = Math.imul(n ^ (n >>> 13), 1274126177); n ^= n >>> 16; return (n >>> 0) / 4294967296; }
+function vnoise(x, z) {
+  const ix = Math.floor(x), iz = Math.floor(z); let fx = x - ix, fz = z - iz; fx = fx * fx * (3 - 2 * fx); fz = fz * fz * (3 - 2 * fz);
+  const a = hash2(ix, iz), b = hash2(ix + 1, iz), c = hash2(ix, iz + 1), d = hash2(ix + 1, iz + 1);
+  return (a + (b - a) * fx) * (1 - fz) + (c + (d - c) * fx) * fz;
+}
+function fbm(x, z) { return 0.55 * vnoise(x, z) + 0.28 * vnoise(x * 2.03 + 5.2, z * 2.03 + 1.3) + 0.17 * vnoise(x * 4.1 + 9.7, z * 4.1 + 4.4); }
+function ridged(x, z) { // 0..1, sharp crests
+  let s = 0, amp = 0.5, f = 1, norm = 0;
+  for (let o = 0; o < 4; o++) { let n = 1 - Math.abs(2 * vnoise(x * f, z * f) - 1); n *= n; s += n * amp; norm += amp; amp *= 0.5; f *= 2.07; }
+  return s / norm;
+}
+// terracing: flat benches separated by steep risers (cliff bands)
+function terrace(h, step, riser) { const t = h / step, i = Math.floor(t), f = t - i; return (i + sstep(1 - riser, 1, f)) * step; }
 function duneFn(x, z) {
-  const d = Math.max(Math.abs(x), Math.abs(z)) - HALF; if (d <= 40) return 0;
-  const t = Math.min(1, (d - 40) / 560), a = 6.5 * t * t * (3 - 2 * t);
-  const n = 0.5 + 0.5 * (0.55 * Math.sin(x * 0.0061 + z * 0.0023 + 1.3) + 0.3 * Math.sin(-x * 0.0029 + z * 0.0074 + 0.4) + 0.15 * Math.sin((x + z) * 0.0131 + 2.1));
-  return a * Math.pow(Math.max(0, n), 1.4);
+  if (inCity(x, z)) return 0; // river bed inside the city stays flat
+  const d = Math.max(Math.abs(x), Math.abs(z)) - HALF; if (d <= OUTER_RING) return 0;
+  // countryside: rolling hills, fading in from the outer ring
+  const g = sstep(OUTER_RING, OUTER_RING + 260, d);
+  let h = g * (1.5 + 13 * fbm(x * 0.0016 + 3.3, z * 0.0016 + 7.7) + 3.5 * fbm(x * 0.0051 + 1.1, z * 0.0051 + 2.9));
+  // mountains: the range starts with a cliff escarpment (a steep wall 60-160 m high along a wandering line), then
+  // stepped plateaus / cliff bands climbing to ridged peaks
+  const wob = 260 * (fbm(x * 0.0009 + 13.1, z * 0.0009 + 4.2) - 0.5) + 70 * (fbm(x * 0.0031 + 1.7, z * 0.0031 + 9.3) - 0.5);
+  const e = d + wob; // distance warped so the cliff line wanders in and out
+  const m = sstep(GRASS_END, GRASS_END + 70, e);
+  if (m > 0) {
+    const wx = x + 180 * (fbm(x * 0.0007 + 11, z * 0.0007 + 5) - 0.5), wz = z + 180 * (fbm(x * 0.0007 + 2, z * 0.0007 + 8) - 0.5);
+    const rg = ridged(wx * 0.00085, wz * 0.00085);
+    const mass = 0.45 + 0.55 * fbm(x * 0.00045 + 21, z * 0.00045 + 13);
+    const wall = 70 + 90 * fbm(x * 0.0006 + 51, z * 0.0006 + 27); // escarpment height varies along the line
+    let mh = wall + Math.pow(rg, 1.25) * 460 * mass + 30 * fbm(x * 0.0023 + 4, z * 0.0023 + 6);
+    // cliff bands above the wall
+    const step = 55 + 20 * fbm(x * 0.0009 + 31, z * 0.0009 + 17);
+    mh = terrace(mh, step, 0.1);
+    const top = sstep(GRASS_END + 70, GRASS_END + 900, e); // ground keeps rising behind the escarpment
+    h = h * (1 - m) + m * (mh * (0.8 + 0.2 * top)) + 25 * top * fbm(x * 0.0012 + 7, z * 0.0012 + 2);
+  }
+  return h;
 }
 function sandTicks() {
-  const t = new Set([RIVER_X0, RIVER_X1]);
-  for (let v = -HALF - 1200; v <= HALF + 1200; v += 40) t.add(v);
-  for (let v = HALF + 1200, st = 40; v < SAND_E; st *= 1.3, v += st) { t.add(Math.min(v, SAND_E)); t.add(-Math.min(v, SAND_E)); }
+  const t = new Set([RIVER_X0, RIVER_X1, -HALF, HALF]);
+  const FINE = HALF + 3600; // 40 m cells out past the mountain belt so cliff edges stay crisp
+  for (let v = -FINE; v <= FINE; v += 40) t.add(v);
+  for (let v = FINE, st = 52; v < SAND_E; st *= 1.3, v += st) { t.add(Math.min(v, SAND_E)); t.add(-Math.min(v, SAND_E)); }
   t.add(SAND_E); t.add(-SAND_E); return [...t].sort((a, b) => a - b);
 }
 const inCity = (x, z) => x > -HALF + 1e-3 && x < HALF - 1e-3 && z > -HALF + 1e-3 && z < HALF - 1e-3;
@@ -125,6 +165,8 @@ export class City {
     // city ground (two sides of the old river channel); everything else is sand
     scene.add(landQuad(-HALF, RIVER_X0, -HALF, HALF, streetMat), landQuad(RIVER_X1, HALF, -HALF, HALF, streetMat));
     this.buildSand(scene);
+    this.buildOuterRing(scene);
+    this.buildOuterTrees(scene);
     // bridges across the river at every street row
     this.bridges = [];
     const deckMat = new THREE.MeshStandardMaterial({ color: 0x5a5d61, roughness: 0.6, metalness: 0.4 });
@@ -304,15 +346,152 @@ export class City {
     this.buildLandmarks();
   }
   prop(mesh) { this.propMeshes.push(mesh); return mesh; }
+  // Sparse outer city edge: a ring OUTER_RING m deep around the city square. The city's own street lines continue out as
+  // wider roads (every second cross street is dropped, so blocks are bigger), with fewer, lower buildings (1-3 storeys,
+  // brick / stucco / concrete) set in grass, plus scattered trees. Flat ground (terrain height 0), buildings get collision
+  // boxes in this.outerCells (looked up by boxesNear outside the city grid).
+  buildOuterRing(scene) {
+    const R = OUTER_RING, RO = HALF + R, RW = 28, HR = RW / 2, r = rng(4242), grp = new THREE.Group(); grp.name = 'outerRing';
+    this.outerCells = new Map();
+    const addBox = b => { for (let i = Math.floor((b.minX + HALF) / BLOCK) - 1; i <= Math.floor((b.maxX + HALF) / BLOCK) + 1; i++) for (let j = Math.floor((b.minZ + HALF) / BLOCK) - 1; j <= Math.floor((b.maxZ + HALF) / BLOCK) + 1; j++) {
+      const key = i + ',' + j; if (!this.outerCells.has(key)) this.outerCells.set(key, []); this.outerCells.get(key).push(b); } };
+    // road strips (merged, one draw call): asphalt with a dashed centre line, drawn into a small canvas texture
+    const rc = document.createElement('canvas'); rc.width = 64; rc.height = 256; const rg = rc.getContext('2d', { willReadFrequently: true });
+    rg.fillStyle = '#3d3e40'; rg.fillRect(0, 0, 64, 256);
+    for (let k = 0; k < 900; k++) { const v = 50 + (r() * 30 | 0); rg.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',.5)'; rg.fillRect(r() * 64, r() * 256, 1, 1); }
+    rg.fillStyle = '#b9b6aa'; rg.fillRect(0, 0, 3, 256); rg.fillRect(61, 0, 3, 256); // edge lines
+    rg.fillStyle = '#d8d4c4'; for (let y = 0; y < 256; y += 64) rg.fillRect(30, y + 10, 4, 36); // centre dashes
+    const rtex = new THREE.CanvasTexture(rc); rtex.wrapS = rtex.wrapT = THREE.RepeatWrapping; rtex.colorSpace = THREE.SRGBColorSpace; rtex.anisotropy = 8;
+    const roadMat = worldDetail(new THREE.MeshStandardMaterial({ map: rtex, roughness: 0.9 }), { grain: 0.14, grainScale: 7, tone: 0.1, toneScale: 0.03 }); roadMat.envMapIntensity = 0.5;
+    const P = [], U = [], I = [];
+    // strip from a0..a1 along axis, centred at c across, u across the width, v along (dash period 24 m)
+    const strip = (axis, c, a0, a1) => { if (a1 - a0 < 1) return; const b = P.length / 3, w0 = c - HR, w1 = c + HR, v0 = a0 / 24, v1 = a1 / 24;
+      if (axis === 'z') { P.push(w0, 0.03, a0, w1, 0.03, a0, w1, 0.03, a1, w0, 0.03, a1); } else { P.push(a0, 0.03, w1, a0, 0.03, w0, a1, 0.03, w0, a1, 0.03, w1); }
+      U.push(0, v0, 1, v0, 1, v1, 0, v1); I.push(b, b + 2, b + 1, b, b + 3, b + 2); };
+    const centres = []; for (let i = 0; i <= GRID; i += 2) centres.push(-HALF + i * BLOCK + ROAD / 2); // every second street
+    const cross = k => k % 2 === 0; // keep every second cross street
+    // roads running outward (perpendicular to each city side)
+    for (const c of centres) {
+      strip('z', c, HALF, RO); strip('z', c, -RO, -HALF); strip('x', c, HALF, RO); strip('x', c, -RO, -HALF); }
+    // cross streets parallel to each side, plus the ring road at the outer edge of the ring; corners get the full grid
+    for (let k = 0; k * BLOCK <= R + 1; k++) { if (k > 0 && !cross(k) && k * BLOCK < R - 1) continue; const off = Math.min(k * BLOCK + ROAD / 2, R - HR);
+      for (const s of [1, -1]) { strip('x', s * (HALF + off), -RO, RO); strip('z', s * (HALF + off), -RO, RO); } }
+    // corner infill: continue the outward roads through the corners
+    const rg2 = new THREE.BufferGeometry(); rg2.setAttribute('position', new THREE.Float32BufferAttribute(P, 3)); rg2.setAttribute('uv', new THREE.Float32BufferAttribute(U, 2)); rg2.setIndex(I); rg2.computeVertexNormals();
+    grp.add(new THREE.Mesh(rg2, roadMat));
+    // lots between roads
+    const lines = []; // road bands along one axis as [lo, hi] sorted, covering the ring
+    for (const c of centres) lines.push(c);
+    const bands = arr => arr.map(c => [c - HR, c + HR]).sort((a, b) => a[0] - b[0]);
+    const lotsBetween = bands => { const out = []; for (let k = 0; k < bands.length - 1; k++) if (bands[k + 1][0] - bands[k][1] > 20) out.push([bands[k][1], bands[k + 1][0]]); return out; };
+    const outBands = []; for (let k = 0; k * BLOCK <= R + 1; k++) { if (k > 0 && !cross(k) && k * BLOCK < R - 1) continue; outBands.push(Math.min(k * BLOCK + ROAD / 2, R - HR)); }
+    const lots = [];
+    const inRoad = (x, z) => false;
+    for (const s of [1, -1]) {
+      // north / south bands: |z| in [HALF, RO], |x| <= HALF
+      { const zb = bands(outBands.map(o => s * (HALF + o))); const zl = lotsBetween(zb); const xl = lotsBetween(bands(centres));
+        for (const [z0, z1] of zl) for (const [x0, x1] of xl) lots.push([x0, x1, z0, z1]); }
+      // east / west bands
+      { const xb = bands(outBands.map(o => s * (HALF + o))); const xl = lotsBetween(xb); const zl = lotsBetween(bands(centres));
+        for (const [x0, x1] of xl) for (const [z0, z1] of zl) lots.push([x0, x1, z0, z1]); }
+    }
+    // corners
+    for (const sx of [1, -1]) for (const sz of [1, -1]) { const xl = lotsBetween(bands(outBands.map(o => sx * (HALF + o)))); const zl = lotsBetween(bands(outBands.map(o => sz * (HALF + o))));
+      for (const [x0, x1] of xl) for (const [z0, z1] of zl) lots.push([x0, x1, z0, z1]); }
+    const PAL = [[0xbdb6a8, 0xa9a69f, 0xd2cab9], [0x8e4c37, 0x9f5d42, 0xab7a5c, 0xb38d6c], [0xddd1b6, 0xcdbda1, 0xe4dbc8, 0xbcab8f]];
+    const blds = [], trees = [];
+    for (const [x0, x1, z0, z1] of lots) {
+      const lw = x1 - x0, ld = z1 - z0, n = r() < 0.42 ? 0 : r() < 0.7 ? 1 : 2;
+      const placed = [];
+      for (let b = 0; b < n; b++) {
+        const w = Math.min(lw - 8, 14 + r() * 18), dd = Math.min(ld - 8, 12 + r() * 16); if (w < 8 || dd < 8) continue;
+        const bx = x0 + 4 + w / 2 + r() * Math.max(0, lw - 8 - w), bz = z0 + 4 + dd / 2 + r() * Math.max(0, ld - 8 - dd);
+        if (placed.some(p => Math.abs(p[0] - bx) < (p[2] + w) / 2 + 4 && Math.abs(p[1] - bz) < (p[3] + dd) / 2 + 4)) continue;
+        placed.push([bx, bz, w, dd]);
+        const storeys = 1 + (r() * 3 | 0), h = 3.6 * storeys + 0.8, ps = r(), style = ps < 0.45 ? 2 : ps < 0.8 ? 3 : 1, pal = PAL[style - 1];
+        blds.push({ bx, bz, w, dd, h, style, seed: r(), col: new THREE.Color(pal[r() * pal.length | 0]).multiplyScalar(0.85 + r() * 0.25) });
+        addBox({ minX: bx - w / 2, maxX: bx + w / 2, minZ: bz - dd / 2, maxZ: bz + dd / 2, top: h, bld: true });
+      }
+      const nt = 1 + (r() * 4 | 0);
+      for (let t = 0; t < nt; t++) { const tx = x0 + 2 + r() * (lw - 4), tz = z0 + 2 + r() * (ld - 4);
+        if (placed.some(p => Math.abs(p[0] - tx) < p[2] / 2 + 2.5 && Math.abs(p[1] - tz) < p[3] / 2 + 2.5)) continue; trees.push([tx, tz, 0.8 + r() * 0.5]); }
+    }
+    if (blds.length) {
+      const box = new THREE.BoxGeometry(1, 1, 1); box.translate(0, 0.5, 0); { const ix = box.index.array; box.setIndex([...ix.slice(0, 18), ...ix.slice(24)]); box.clearGroups(); }
+      const aB = new Float32Array(blds.length * 2); blds.forEach((o, k) => { aB[k * 2] = o.style; aB[k * 2 + 1] = o.seed; });
+      box.setAttribute('aBld', new THREE.InstancedBufferAttribute(aB, 2));
+      const im = new THREE.InstancedMesh(box, this.mats.bMat, blds.length), m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), s = new THREE.Vector3();
+      blds.forEach((o, k) => { im.setMatrixAt(k, m.compose(p.set(o.bx, 0, o.bz), q.identity(), s.set(o.w, o.h, o.dd))); im.setColorAt(k, o.col); });
+      im.computeBoundingSphere(); grp.add(im);
+    }
+    this.outerTrees = trees;
+    scene.add(grp); this.outerGroup = grp; this.outerStats = { lots: lots.length, blds: blds.length };
+  }
+  // scattered low-poly trees: in the grassy lots of the outer ring and across the countryside (none on steep ground or cliffs).
+  // Two instanced draw calls (trunks + canopies).
+  buildOuterTrees(scene) {
+    const r = rng(777), list = (this.outerTrees || []).map(([x, z, s]) => [x, z, s]);
+    const slopeAt = (x, z) => Math.hypot(this.groundAt(x + 12, z) - this.groundAt(x - 12, z), this.groundAt(x, z + 12) - this.groundAt(x, z - 12)) / 24;
+    const R1 = HALF + OUTER_RING + 60;
+    for (let k = 0; k < 9000 && list.length < 1500; k++) {
+      const x = (r() * 2 - 1) * (HALF + 2300), z = (r() * 2 - 1) * (HALF + 2300);
+      const d = Math.max(Math.abs(x), Math.abs(z)) - HALF; if (d < OUTER_RING + 10) continue;
+      const h = this.groundAt(x, z); if (h > 120 || slopeAt(x, z) > 0.32) continue;
+      // clumps: thin out with a noise mask so trees form copses and hedgerow-like groups
+      if (fbm(x * 0.0025 + 3, z * 0.0025 + 8) < 0.5 && r() < 0.8) continue;
+      list.push([x, z, 1.6 + r() * 1.2]);
+    }
+    if (!list.length) return;
+    const tg = new THREE.CylinderGeometry(0.16, 0.28, 3.4, 5, 1, true); tg.translate(0, 1.7, 0);
+    const blob = (rad, x, y, z, sd) => { const b = new THREE.IcosahedronGeometry(rad, 0); const a = b.attributes.position; for (let k = 0; k < a.count; k++) { const f = 0.85 + Math.sin(a.getX(k) * 3.1 + a.getZ(k) * 2.3 + sd) * 0.12; a.setXYZ(k, a.getX(k) * f, a.getY(k) * 0.9 * f, a.getZ(k) * f); } b.translate(x, y, z); return b; };
+    const cg = mergeGeometries([blob(2.3, 0, 5.2, 0, 0), blob(1.7, 1.3, 4.4, 0.7, 1), blob(1.8, -1.1, 4.6, -0.8, 2)]); cg.computeVertexNormals();
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4a3626, roughness: 0.9, side: THREE.DoubleSide });
+    const leafMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, flatShading: true }); leafMat.envMapIntensity = 0.5;
+    const ti = new THREE.InstancedMesh(tg, trunkMat, list.length), ci = new THREE.InstancedMesh(cg, leafMat, list.length);
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), s = new THREE.Vector3(), UP = new THREE.Vector3(0, 1, 0), col = new THREE.Color();
+    list.forEach(([x, z, sc], k) => { const y = Math.max(0, this.groundAt(x, z) - 0.05); q.setFromAxisAngle(UP, r() * 6.28); m.compose(p.set(x, y, z), q, s.set(sc, sc * (0.9 + r() * 0.35), sc));
+      ti.setMatrixAt(k, m); ci.setMatrixAt(k, m); ci.setColorAt(k, col.setHSL(0.26 + r() * 0.06, 0.45 + r() * 0.15, 0.13 + r() * 0.06)); });
+    ti.computeBoundingSphere(); ci.computeBoundingSphere(); ti.name = 'outerTreeTrunks'; ci.name = 'outerTreeCanopies';
+    scene.add(ti, ci); this.outerTreeMeshes = [ti, ci]; this.outerTreeCount = list.length;
+  }
   buildSand(scene) {
     const xs = sandTicks(), zs = xs, nx = xs.length, nz = zs.length, H = new Float32Array(nx * nz);
     for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) H[i * nz + j] = duneFn(xs[i], zs[j]);
     this.sand = { xs, zs, H, nz };
     const keep = (i, j) => { const cx = (xs[i] + xs[i + 1]) / 2, cz = (zs[j] + zs[j + 1]) / 2; return !inCity(cx, cz) || isRiver(cx); };
-    const P = new Float32Array(nx * nz * 3); for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) { const k = (i * nz + j) * 3; P[k] = xs[i]; P[k + 1] = H[i * nz + j] - 0.02; P[k + 2] = zs[j]; }
+    const P = new Float32Array(nx * nz * 3), UV = new Float32Array(nx * nz * 2), COL = new Float32Array(nx * nz * 3);
+    const TILE = 28; // metres per texture tile
+    const cGrass = new THREE.Color(0x5d8a34), cDry = new THREE.Color(0xa89a52), cEarth = new THREE.Color(0x7d6440), cRock = new THREE.Color(0x7a7166), cRockDk = new THREE.Color(0x554e46), cHigh = new THREE.Color(0x9c968c), cBed = new THREE.Color(0x8a7656);
+    const tmp = new THREE.Color(), tmp2 = new THREE.Color();
+    const Hat = (i, j) => H[Math.min(nx - 1, Math.max(0, i)) * nz + Math.min(nz - 1, Math.max(0, j))];
+    for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) {
+      const k = i * nz + j, x = xs[i], z = zs[j], h = H[k];
+      P[k * 3] = x; P[k * 3 + 1] = h - 0.02; P[k * 3 + 2] = z;
+      UV[k * 2] = x / TILE; UV[k * 2 + 1] = z / TILE;
+      // slope from neighbouring grid heights
+      const sx = (Hat(i + 1, j) - Hat(i - 1, j)) / Math.max(1, xs[Math.min(nx - 1, i + 1)] - xs[Math.max(0, i - 1)]);
+      const sz = (Hat(i, j + 1) - Hat(i, j - 1)) / Math.max(1, zs[Math.min(nz - 1, j + 1)] - zs[Math.max(0, j - 1)]);
+      const slope = Math.hypot(sx, sz);
+      const d = Math.max(Math.abs(x), Math.abs(z)) - HALF;
+      // field variation: patches of lush grass, dry grass and earth
+      const f1 = fbm(x * 0.0021 + 40, z * 0.0021 + 3), f2 = fbm(x * 0.0067 + 8, z * 0.0067 + 19);
+      tmp.copy(cGrass).lerp(cDry, sstep(0.5, 0.72, f1) * 0.8).lerp(cEarth, sstep(0.62, 0.8, f2) * 0.55);
+      const mtn = sstep(GRASS_END - 100, GRASS_END + 500, d);
+      tmp.lerp(tmp2.copy(cGrass).lerp(cDry, 0.35), mtn * 0.5); // mountain meadows a bit drier / duller
+      // rock on steep faces and on high ground
+      const rock = Math.max(sstep(0.5, 0.95, slope), sstep(170, 360, h) * 0.55 * mtn);
+      tmp2.copy(cRock).lerp(cRockDk, sstep(0.9, 1.8, slope)).lerp(cHigh, sstep(260, 420, h) * 0.6);
+      tmp.lerp(tmp2, Math.min(1, rock));
+      if (inCity(x, z) && isRiver(x)) tmp.copy(cBed).lerp(cEarth, fbm(x * 0.02, z * 0.02) * 0.6); // pebble / earth bed under the bridges
+      const v = 0.9 + 0.2 * fbm(x * 0.013 + 2, z * 0.013 + 9); // small brightness variation
+      COL[k * 3] = tmp.r * v; COL[k * 3 + 1] = tmp.g * v; COL[k * 3 + 2] = tmp.b * v;
+    }
     const I = []; for (let i = 0; i < nx - 1; i++) for (let j = 0; j < nz - 1; j++) if (keep(i, j)) { const a = i * nz + j, b = (i + 1) * nz + j; I.push(a, a + 1, b + 1, a, b + 1, b); } // split a -> b+1 (matches groundAt)
-    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(P, 3)); g.setIndex(I); g.computeVertexNormals(); g.computeBoundingSphere();
-    const mat = new THREE.MeshStandardMaterial({ color: 0xd8c29a, roughness: 1, metalness: 0 }); mat.envMapIntensity = 0.55;
+    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(P, 3)); g.setAttribute('uv', new THREE.BufferAttribute(UV, 2)); g.setAttribute('color', new THREE.BufferAttribute(COL, 3));
+    g.setIndex(I); g.computeVertexNormals(); g.computeBoundingSphere();
+    const ct = countrysideTexture();
+    const mat = new THREE.MeshStandardMaterial({ map: ct, vertexColors: true, roughness: 1, metalness: 0 }); mat.envMapIntensity = 0.5;
+    this.texRedraw.push([mat, () => countrysideTexture()]);
     const m = new THREE.Mesh(g, mat); m.name = 'sandDunes'; scene.add(m); this.sandMesh = m;
   }
   // sand surface height (0 inside the city / on the old river bed); same triangles as the mesh
@@ -355,7 +534,9 @@ export class City {
       const br = new THREE.Mesh(new THREE.BoxGeometry(12, 6, 6), mat); br.position.set(o.cx, 200, o.cz); add(br, o); }
   }
   blockAt(x, z) { const i = Math.floor((x + HALF) / BLOCK), j = Math.floor((z + HALF) / BLOCK); if (i < 0 || j < 0 || i >= GRID || j >= GRID) return null; return this.blocks[i * GRID + j]; }
-  boxesNear(x, z) { const blk = this.blockAt(x, z); if (blk) return blk.b; return []; }
+  boxesNear(x, z) { const blk = this.blockAt(x, z); if (blk) return blk.b;
+    if (this.outerCells) { const l = this.outerCells.get(Math.floor((x + HALF) / BLOCK) + ',' + Math.floor((z + HALF) / BLOCK)); if (l) return l; }
+    return []; }
   heightAt(x, z, r = 0) {
     let h = this.groundAt(x, z);
     for (const b of this.boxesNear(x, z)) if (x > b.minX - r && x < b.maxX + r && z > b.minZ - r && z < b.maxZ + r) h = Math.max(h, b.top);

@@ -83,6 +83,26 @@ export function grassTexture(S = 256) {
   return finish(c);
 }
 
+// Countryside ground for the terrain outside the city: grass with earth / dry-grass patches, fine blade strokes and a few
+// small pebbles. Tileable (every stamp is repeated across the edges). Tinted per vertex by the terrain (green fields,
+// dry grass, earth, grey-brown rock on cliff faces), so the base is kept fairly light.
+export function countrysideTexture(S = 512) {
+  const c = document.createElement('canvas'); c.width = c.height = S; const g = c.getContext('2d', { willReadFrequently: true }), r = rngTex(2026);
+  g.fillStyle = '#b4b4a4'; g.fillRect(0, 0, S, S);
+  const wrap = (x, y, fn) => { for (const dx of [-S, 0, S]) for (const dy of [-S, 0, S]) { g.save(); g.translate(x + dx, y + dy); fn(); g.restore(); } };
+  for (let k = 0; k < 70; k++) {
+    const x = r() * S, y = r() * S, rad = S * (0.05 + r() * 0.13), t = r();
+    const col = t < 0.3 ? '140,124,92' : t < 0.6 ? '170,162,120' : '120,136,96';
+    wrap(x, y, () => { const gr = g.createRadialGradient(0, 0, 0, 0, 0, rad); gr.addColorStop(0, 'rgba(' + col + ',' + (0.25 + r() * 0.25) + ')'); gr.addColorStop(1, 'rgba(' + col + ',0)'); g.fillStyle = gr; g.beginPath(); g.arc(0, 0, rad, 0, 7); g.fill(); });
+  }
+  speckle(g, 0, 0, S, S, 30, r);
+  for (let i = 0; i < 26000; i++) { const l = 22 + r() * 30, h = 62 + r() * 40; g.fillStyle = 'hsla(' + h + ',' + (14 + r() * 12) + '%,' + (l + 22) + '%,.5)'; const x = r() * S, y = r() * S, w = 1 + r(), hh = 2 + r() * 4;
+    g.fillRect(x, y, w, hh); if (x + w > S) g.fillRect(x - S, y, w, hh); if (y + hh > S) g.fillRect(x, y - S, w, hh); }
+  for (let k = 0; k < 900; k++) { const x = r() * S, y = r() * S, rad = 0.8 + r() * 2.2, v = 95 + r() * 35 | 0;
+    wrap(x, y, () => { g.fillStyle = 'rgba(40,36,28,.35)'; g.beginPath(); g.arc(0.6, 0.8, rad, 0, 7); g.fill(); g.fillStyle = 'rgb(' + v + ',' + (v - 6) + ',' + (v - 16) + ')'; g.beginPath(); g.arc(0, 0, rad, 0, 7); g.fill(); }); }
+  return finish(c, true, 8);
+}
+
 // GLSL helpers shared by the detail shaders
 export const NOISE_GLSL = `
 float h21(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
