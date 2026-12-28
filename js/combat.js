@@ -28,7 +28,7 @@ export const LOCKSW = { dead: 0.3, flick: 0.72, cd: 0.35, ease: 0.6 };
 // more than ~turnDeg away, hit something (wall smash) or maxT runs out; then they're flung on along the carry
 // flying tackle carry height (Ben t345u): victim root Y relative to the attacker's root so the attacker's head and shoulders
 // meet the victim's chest / shoulders (Tiger's look). Characters not listed keep +0.1.
-export const CARRY_DY = { centurion: { drive: -0.45, ram: -0.7 }, villainC: { drive: -0.4, ram: -0.75 }, villainA: { drive: 0.1, ram: -0.3 }, villainB: { drive: 0.1, ram: -0.3 } };
+export const CARRY_DY = { centurion: { drive: -0.45, ram: -0.7 }, nolan: { drive: -0.45, ram: -0.7 }, villainC: { drive: -0.4, ram: -0.75 }, villainA: { drive: 0.1, ram: -0.3 }, villainB: { drive: 0.1, ram: -0.3 } };
 export const RAM = { minSpeed: 80, aheadDot: 0.5, closeSpeed: 40, r: 2.4, stopK: 0.45, turnDot: 0.64, maxT: 5, minT: 0.1, // Ben t278u: ram carry lasts up to 5 s and no longer ends on a turn / stop
   // lock-on flight: home toward the locked target while approaching (flyAccel alone cannot turn at 300–700 m/s),
   // and a slightly larger swept catch so a top-speed pass cannot tunnel through. No assist when flying away or sideways.

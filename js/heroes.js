@@ -1019,6 +1019,7 @@ export class Hero {
     if (this.eyeGlowMat) { const gl = this.eyeGlow || 0; this.eyeGlowMat.opacity = Math.min(1, gl * 1.2); for (const m of this.eyeGlows) m.scale.setScalar(0.01 + this.glowSize * gl * (0.85 + 0.15 * Math.sin(this.t * 40))); }
     this.chokePose(dt);
     this.stompPose(dt);
+    this.tackledPose(dt);
     if (this.def.lightning) this.boltPose(dt);
     // aim the striking arm at the target (pitch), compensating for whole-body lean
     if (!rd && act && !act.beam && (act.type === 'blast' || act.type === 'punch') && A.upperArmR) {
@@ -1333,6 +1334,38 @@ export class Hero {
       this.aimBone(B('shin.' + side), _c2.set(0, -1, 0).addScaledVector(Fv, -0.08 + (k < 0 ? sw2 : sw) * 0.6).add(out), w);
     }
     this.aimBone(B('neck'), _c2.copy(U).addScaledVector(Fv, -0.35), w * 0.8); // head forced back
+  }
+  // ---- tackled victim (Ben t355u): being driven / rammed backwards, the arms and legs trail forward toward the attacker ----
+  // Applies while a flying attacker carries this fighter in the drive / ram (not the choke hold, not Black Feud's neck carry,
+  // not the stomp). World-space aims, so it reads the same whatever the victim's flight pitch. Blends in on contact and
+  // eases back out as soon as the carry ends (release, cancel, slam, ragdoll, KO), so nothing stays stuck in the pose.
+  tackledPose(dt) {
+    const A = this.anim; if (!A || !A.B) return;
+    const g = this.grabbedBy, ga = g && g.action;
+    const on = !this.ragdoll && !this.ko && !!ga && ga.type === 'tackle' && ga.mode === 'drive' && !g.def.noFly
+      && this.faceSlamPitch === undefined && !this.slammedBy && !this.legGrabbedBy;
+    this.tackledW = THREE.MathUtils.clamp((this.tackledW || 0) + (on ? dt * 12 : -dt * 7), 0, 1);
+    const w = this.tackledW; if (w <= 0) return;
+    const e = w * w * (3 - 2 * w), B = A.B;
+    this.rig.root.updateMatrixWorld(true);
+    // victim faces the attacker (yaw = attacker yaw + PI), so the victim's own forward points at the attacker
+    const F = _cf.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)), Rt = _cr.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)), U = _cu.set(0, 1, 0);
+    const fl = Math.sin(this.t * 7) * 0.05, fl2 = Math.sin(this.t * 6 + 1.9) * 0.05; // slight flutter from the rush of air
+    for (const [side, k] of [['L', -1], ['R', 1]]) {
+      const so = _c4.copy(Rt).multiplyScalar(k), f = k < 0 ? fl : fl2;
+      // arms: thrown forward and out to the sides, past the attacker's shoulders
+      this.aimBone(B('upper_arm.' + side), _c1.copy(F).multiplyScalar(0.8).addScaledVector(so, 0.62).addScaledVector(U, 0.12 + f), e);
+      this.aimBone(B('forearm.' + side), _c1.copy(F).multiplyScalar(0.95).addScaledVector(so, 0.42).addScaledVector(U, 0.02 + f), e);
+      this.aimBone(B('hand.' + side), _c1.copy(F).multiplyScalar(1.0).addScaledVector(so, 0.3), e * 0.85);
+      // legs: flung forward and down, knees slightly bent, feet trailing a touch lower
+      this.aimBone(B('thigh.' + side), _c1.copy(F).multiplyScalar(0.78).addScaledVector(U, -0.62 + f).addScaledVector(so, 0.2), e);
+      this.aimBone(B('shin.' + side), _c1.copy(F).multiplyScalar(0.9).addScaledVector(U, -0.42 - f).addScaledVector(so, 0.12), e);
+      this.aimBone(B('foot.' + side), _c1.copy(F).multiplyScalar(0.8).addScaledVector(U, -0.6), e * 0.8);
+    }
+    // torso: slight backward arch, head tipped back from the impact
+    const sp = B('spine'); if (sp) sp.quaternion.multiply(_cd.setFromAxisAngle(_cv.set(1, 0, 0), -0.16 * e));
+    this.aimBone(B('neck'), _c2.copy(U).addScaledVector(F, -0.3), e * 0.6);
+    this.aimBone(B('head'), _c2.copy(U).addScaledVector(F, -0.45), e * 0.6);
   }
   // ---- face slam = aerial stomp (Ben t300u) ----
   // attacker: upright, descending onto the victim with the right leg bent (knee raised, foot driving down) as if stepping on them,
