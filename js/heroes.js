@@ -961,6 +961,13 @@ export class Hero {
           const sr = THREE.MathUtils.clamp((hs - 8) / 18, 0, 1); tgt.idle *= 1 - sr; tgt.run *= 1 - sr; if (tgt.run_sprint) tgt.run_sprint *= 1 - sr; tgt.sprint_super = sr;
           acts.sprint_super.setEffectiveTimeScale(THREE.MathUtils.clamp(hs / 34, 0.8, 1.9));
         }
+        if (this.doubleSprint && this.key === 'blackFeud' && !act) { // Black Feud double sprint: running animation 6x his usual running speed (Ben, 28 Dec)
+          const usual = THREE.MathUtils.clamp(this.def.run / (this.def.style === 'fire' ? 13 : 15), 0.7, 1.7); // his normal-run cadence (hs = run speed)
+          const ts6 = usual * 6;
+          if (has('run')) acts.run.setEffectiveTimeScale(ts6);
+          if (has('run_sprint')) acts.run_sprint.setEffectiveTimeScale(ts6);
+          if (has('sprint_super')) acts.sprint_super.setEffectiveTimeScale(ts6); // ?oldrun only
+        }
         if (this.charge > 0 && has('crouch')) { const c = Math.min(1, this.charge * 2); tgt.idle *= 1 - c; tgt.run *= 1 - c; if (tgt.run_sprint) tgt.run_sprint *= 1 - c; tgt.crouch = c; drive('crouch', 0.42); }
       } else if (this.state === 'air') tgt.air = 1;
       else if (act && act.beam) { tgt.fly_hover = 1; } // beam in flight: the body stands upright, so drop the cruise pose (Centurion's raised fist) and brace in the hover stance
