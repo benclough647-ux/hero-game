@@ -1495,8 +1495,8 @@ export class Hero {
     const d = this.mv, fire = d.style === 'fire', bf = !!d.noFly; this.t += dt;
     if (bf && this.state === 'fly') { this.state = 'air'; this.fromJump = false; } // Black Feud: anything that would put him in flight (counter, recover, respawn) just leaves him airborne
     const stun = this.knockT > 0; if (stun) { this.knockT -= dt; inp = NO_INP; }
-    else if (this.action?.type === 'counter' || (this.grabbing && !this.action?.ram && !(this.isPlayer && this.action?.type === 'tackle' && this.action.mode === 'drive'))) inp = NO_INP; // counter: scripted; choke hold / drive: the stick and B pick grab options instead (combat.chokeStep). Ben t278u: your drive out of the hold keeps the stick
-    else if (this.isPlayer && this.grabbing && this.action?.mode === 'drive' && !this.action.ram) inp = { ...inp, cancelPressed: false }; // (B did nothing during the drive before) // counter: scripted; choke hold / drive: the stick and B pick grab options instead (combat.chokeStep)
+    else if ((this.grabbing && !this.action?.ram) || this.action?.type === 'counter') inp = NO_INP; // counter: scripted; choke hold / drive: the stick and B pick grab options instead (combat.chokeStep). Tackle steering reverted (Ben 28 Dec): the drive out of the hold no longer takes the stick
+    else if (this.isPlayer && this.grabbing && this.action?.ram) inp = { ...inp, moveX: 0, moveY: 0, boost: 0, descend: 0, jump: false, jumpPressed: false }; // Tackle steering reverted (Ben 28 Dec): ram carry ignores the stick (B still lets go)
     const fwd = cam.flatForward, right = cam.right;
     const wish = V().addScaledVector(fwd, inp.moveY).addScaledVector(right, inp.moveX);
     const prevYaw = this.yaw;
@@ -1565,7 +1565,8 @@ export class Hero {
       if (this.state !== 'fly') this.state = 'fly';
       this.vel.multiplyScalar(Math.exp(-dt * 7));
       const fl = city.heightAt(this.pos.x, this.pos.z, 0.5); if (this.pos.y < fl + 1.0) this.vel.y = Math.max(this.vel.y, (fl + 1.0 - this.pos.y) * 4);
-    } else if (this.isPlayer && this.grabbing && act && act.mode === 'drive') { /* Ben t278u: your drive out of the hold: steer it yourself with the stick */
+    } else if (this.isPlayer && this.grabbing && act && act.ram && this.state === 'fly') { // Tackle steering reverted (Ben 28 Dec): the ram carry flies straight on along the impact direction
+      const rd = act.ramDir0 || act.carryDir; this.vel.copy(rd).multiplyScalar(act.ramSpeed || this.vel.length());
     } else if ((bf || this.groundOnly) && act && act.type === 'tackle' && !act.ram && !act.pending && !(act.telegraph > 0) && !stun) {
       // Black Feud: the grab lunge and the neck-carry drive are runs along the ground (no flight)
       const pg = this.isPlayer === true && !this.grabbing, spd = this.grabbing ? act.carrySpeed : d.tackleSpeed * (pg ? PLAYER_GRAB.speed : 1);

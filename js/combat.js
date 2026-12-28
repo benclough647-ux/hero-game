@@ -838,10 +838,9 @@ export class Combat {
       }
       if (a.grabbing) {
         act.grabT = (act.grabT || 0) + dt;
-        const pDrive = a === this.player && act.mode === 'drive'; // Ben t278u: your drive out of the hold is steerable, up to 5 s
-        if (pDrive) { const vs = a.vel.length(); if (vs > 3) act.carryDir.copy(a.vel).divideScalar(vs); }
+        const pDrive = a === this.player && act.mode === 'drive'; // player drive out of the hold: up to 5 s (Ben t278u duration kept); steering reverted (Ben 28 Dec), it runs straight
         // attacker hit a wall first (lost most of its speed)
-        if (act.grabT > 0.12 && a.vel.length() < act.carrySpeed * 0.35 && (!pDrive || this.wallHit(a.grabbing.pos.clone().addScaledVector(act.carryDir, 1.2), 0.6))) {
+        if (act.grabT > 0.12 && a.vel.length() < act.carrySpeed * 0.35) {
           const victim = a.grabbing; const w = this.wallHit(victim.pos.clone().addScaledVector(act.carryDir, 1.2), 0.6);
           const n = w ? w.normal : act.carryDir.clone().negate().setY(0).normalize();
           this.smash(a, victim, n, w ? w.point.setY(victim.pos.y + 1) : this.chest(victim, V()), act.carrySpeed);
@@ -984,7 +983,11 @@ export class Combat {
     if (act.mode && act.mode !== 'drive') { this.holdStep(att, victim); return; }
     const dir = act.carryDir;
     if (att.def.noFly && act.mode === 'drive') { this.neckCarryStep(att, victim, act); return; }
-    const target = this.chest(att, t1).addScaledVector(dir, 1.7).setY(att.pos.y + 0.1);
+    // Flying carry spacing (Ben 28 Dec): 0.95 m closes the old 1.7 m air gap. Tiger, Villain A and Villain B drive
+    // with the arms tucked, so their drive (not the ram) sits 0.20 m closer; the others already touch at 0.95.
+    let carryOff = 0.95;
+    if (!act.ram && (att.key === 'tiger' || att.key === 'villainA' || att.key === 'villainB')) carryOff = 0.75;
+    const target = this.chest(att, t1).addScaledVector(dir, carryOff).setY(att.pos.y + 0.1);
     for (let s = 0.4; s <= 1.7; s += 0.3) { // march from the attacker: stop the victim at the first building face
       const q = t3.copy(att.pos).addScaledVector(dir, s); q.y = att.pos.y + 0.9;
       if (this.city.heightAt(q.x, q.z) > q.y) { target.copy(att.pos).addScaledVector(dir, Math.max(0.3, s - 0.4)).setY(att.pos.y + 0.1); break; }
