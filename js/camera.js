@@ -62,11 +62,18 @@ export class ThirdPersonCamera {
     for (let i = 1; i <= 10; i++) { const t = this.dist * i / 10; p.copy(this.target).addScaledVector(this.forward, -t).add(shoulder).add(rise);
       if (city.heightAt(p.x, p.z, 0.5) > p.y - 0.5) { d = Math.max(1.2, t - this.dist / 10); break; } }
     p.copy(this.target).addScaledVector(this.forward, -d).add(shoulder).add(rise);
-    p.y = Math.max(p.y, 0.6);
+    // terrain: if a cliff / ridge rises between the hero and the camera, pull the camera in to just before it (never closer than 1.2 m)
+    if (city.groundAt) { const t0 = this.target, N = 12; let clear = d;
+      for (let i = 1; i <= N; i++) { const f = i / N, x = t0.x + (p.x - t0.x) * f, y = t0.y + (p.y - t0.y) * f, z = t0.z + (p.z - t0.z) * f;
+        if (city.groundAt(x, z) + 0.3 > y) { clear = Math.max(1.2, d * (i - 1) / N); break; } }
+      if (clear < d) { d = clear; p.copy(this.target).addScaledVector(this.forward, -d).add(shoulder).add(rise); } }
+    // keep the camera above the ground under it (terrain height, not a fixed world Y), same 0.6 m clearance as the old flat-ground clamp
+    p.y = Math.max(p.y, 0.6, city.groundAt ? city.groundAt(p.x, p.z) + 0.6 : 0.6);
     this.cam.position.copy(p); this.cam.lookAt(p.clone().add(this.forward));
     // subtle speed shake (layered sines, no randomness so it stays smooth)
     const sh = Math.min(1, Math.max(0, (sp - 40) / 260)) * 0.006, t = this.t;
     this.cam.rotation.x += (Math.sin(t * 31) + Math.sin(t * 17.3) * 0.6) * sh; this.cam.rotation.y += (Math.sin(t * 27.1) + Math.sin(t * 13.7) * 0.5) * sh;
-    if (this.shakeAmt > 0.001) { const k = this.shakeAmt * 0.035; this.cam.rotation.x += (Math.random() - 0.5) * k; this.cam.rotation.y += (Math.random() - 0.5) * k; this.cam.position.y += (Math.random() - 0.5) * k * 4; this.shakeAmt *= Math.exp(-dt * 6); }
+    if (this.shakeAmt > 0.001) { const k = this.shakeAmt * 0.035; this.cam.rotation.x += (Math.random() - 0.5) * k; this.cam.rotation.y += (Math.random() - 0.5) * k; this.cam.position.y += (Math.random() - 0.5) * k * 4; this.shakeAmt *= Math.exp(-dt * 6);
+      this.cam.position.y = Math.max(this.cam.position.y, 0.6, city.groundAt ? city.groundAt(this.cam.position.x, this.cam.position.z) + 0.6 : 0.6); } // shake must not push the camera into the ground
   }
 }
