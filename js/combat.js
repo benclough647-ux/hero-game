@@ -439,6 +439,7 @@ export class Combat {
     const kind = type === 'grab' ? 'grab' : type;
     const move = type === 'grab' ? 'tackle' : type;
     if (!this.canAct(h) || (h.cd[move] ?? 0) > 0) return false;
+    if (move === 'blast' && h.def.noSpecial) return false; // Nolan: no special move
     if (move === 'blast' && ((h.def.villain && !h._tigerFoe) || (this.player && h !== this.player && !this.isBeamAlly(h)))) return false; // beams: player, or Tiger / Centurion as ally (never villains / Thrug)
     h.aim.copy(aim).normalize();
     if (move === 'tackle' && (h.def.noFly || h.groundOnly)) { h.aim.y = 0; if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); } // Black Feud: the grab lunge runs along the ground
@@ -677,7 +678,8 @@ export class Combat {
     if (inp && !player.ko && enemy) {
       const fwd = camFwd.clone(), lock = this.lockTarget();
       const toE = () => this.chest(enemy, V()).sub(this.chest(player, V())).normalize();
-      if (inp.blastPressed) {
+      if (inp.blastPressed && player.def.noSpecial) { /* Nolan: RT does nothing (no special move) */ }
+      else if (inp.blastPressed) {
         if (player.def.tornado) this.startTornado(player, lock || enemy);
         else this.start(player, 'blast', lock ? toE() : this.aimAt(player, enemy, fwd, 0.8), enemy);
       }
@@ -968,7 +970,7 @@ export class Combat {
     if (b.ragdoll) { b.ragBlend = { q: b.rig.body.quaternion.clone(), y: b.rig.body.position.y, t: 0, dur: 0.25 }; b.flip = null; b.landT = 0;
       this.stats.hits.push({ t: this.t, kind: 'ragdollGrab', amount: 0, target: b.key, attacker: a.key }); }
     act.mode = 'hold'; act.holdT = 0; b.endSuper?.(); a.endSuper?.(); b.ragdoll = null;
-    if (a.key === 'villainC') { act.oneHand = true; act.throat = true; } // Thrug: one-handed throat grab (enemy and playable)
+    if (a.key === 'villainC' || a.def.neckToss) { act.oneHand = true; act.throat = true; } // Thrug: one-handed throat grab (enemy and playable); Nolan too
     a.vel.multiplyScalar(0.25);
     if (a.key === 'tiger' && (a === this.player || a === this.ally) && b !== this.ally && b !== this.player) tigerTackleRoar(); // Ben t245u: Tiger roars when flying into an enemy (tackle grab)
     if (thrugCounter) { this.counter(b, a); return; }
@@ -1041,7 +1043,7 @@ export class Combat {
         if (a.key === 'villainC') { act.mode = 'backhand'; act.bhT = 0; act.charge = 0; act.hitAt = BACKHAND.hitAt; act.struck = false; act.strikeT = undefined; return; }
         act.mode = 'punch'; act.charge = 0;
       }
-      else if (pick === 'spin' && a.key === 'villainC') { act.mode = 'toss'; act.tossT = 0; act.spinRate = 0; } // Thrug: no spin, an effortless neck-hold flick
+      else if (pick === 'spin' && (a.key === 'villainC' || a.def.neckToss)) { act.mode = 'toss'; act.tossT = 0; act.spinRate = 0; } // Thrug: no spin, an effortless neck-hold flick
       else if (pick === 'spin') { act.mode = 'spin'; act.spinT = 0; act.spinRate = 0; }
       else if (pick === 'drive') {
         // rocket forward carrying the victim: the existing carry / building-smash system takes over
@@ -1531,7 +1533,7 @@ export class Combat {
     if (!Array.isArray(enemies)) enemies = [enemies];
     for (const [a, role] of [[player, 'attacker'], ...enemies.map(e => [e, 'victim'])]) {
       if (role === 'victim' && a.grabbing !== player) continue;
-      const act = a.action; if (act?.type === 'tackle' && act.mode && act.mode !== 'drive' && a.grabbing) return { role, mode: act.mode, thrug: a.key === 'villainC', left: Math.max(0, CHOKE.hold - act.holdT), max: CHOKE.hold, charge: act.charge || 0 };
+      const act = a.action; if (act?.type === 'tackle' && act.mode && act.mode !== 'drive' && a.grabbing) return { role, mode: act.mode, thrug: a.key === 'villainC' || !!a.def.neckToss, left: Math.max(0, CHOKE.hold - act.holdT), max: CHOKE.hold, charge: act.charge || 0 };
     }
     return null;
   }
@@ -2233,6 +2235,7 @@ export class Combat {
       }
       const beamAlly = this.isBeamAlly(ai) && !ai._tigerFoe; // (the enemy Tiger uses the plain villain mix like Thrug: 25% grab / 50% punch / 25% tackle)
       let type = beamAlly ? this.chooseAllyAttack() : this.chooseAttack();
+      if (ai.def.noSpecial && type === 'blast') type = 'punch'; // Nolan (AI ally): never tries a special move
       // Ally Tiger / Centurion RT special: same start() / beam path as the player, aimed at the chased foe.
       if (type === 'blast') {
         const range = ai._tigerFoe ? FOE_BEAM.range : ai.def.style === 'fire' ? ROAR.range : EYE.range;

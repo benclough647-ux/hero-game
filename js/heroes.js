@@ -201,6 +201,11 @@ export const HERO_DEFS = {
 // both hands round the enemy's neck instead of the flying tackle. Counter = Centurion's double kick at kickRate x speed.
 HERO_DEFS.blackFeud = { name: 'BLACK FEUD', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'speed', tackleSpeed: 90, mass: 1.0,
   noFly: true, lightning: true, doubleSprint: 2, wallRun: false, /* Ben t293u: Black Feud no longer runs up buildings (was wallRun: true) */ kickRate: 2, carryT: 1.6, punchKbMul: 0.5, /* Ben t251u: his punches knock back half as hard as Villain A's (knockback only, damage unchanged) */ flyHand: 'fist', thumbTuck: [0.5, 0.3, 0, 0], sprintArmSpread: 6, source: 'villainA' };
+// Nolan (Ben t336u): playable character + ally. Centurion's design, stats, flight, cape, animations and sounds (same 55-bone
+// Centurion rig, assets/nolan_skinned.glb by Gideon: Centurion's suit recoloured, Vertrumite head). No special move (noSpecial:
+// RT does nothing, the AI never picks a beam for him) and Thrug's neck-hold toss instead of the spin throw (neckToss).
+HERO_DEFS.nolan = { name: 'NOLAN', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0,
+  clavLift: 0, noSpecial: true, neckToss: true };
 export const PLAYABLE = ['tiger', 'centurion'];
 export const VILLAINS = ['villainA', 'villainB'];
 
@@ -246,7 +251,7 @@ const lerpAng = (a, b, t) => { let d = ((b - a + Math.PI) % (Math.PI * 2) + Math
 
 // ---------- game-ready GLB models ----------
 // Rigged + animated heroes (skeleton, skinned body/cape LOD0+LOD1, mohawk on the head bone, 12 clips).
-const SKINNED_FILES = { tiger: './assets/tiger_skinned.glb', centurion: './assets/cent_skinned.glb', villainA: './assets/villain_a_skinned.glb', villainB: './assets/villain_b_skinned.glb', swat: './assets/swat_skinned.glb', blackFeud: './assets/black_feud_skinned.glb', villainC: './assets/thrug_skinned.glb' };
+const SKINNED_FILES = { tiger: './assets/tiger_skinned.glb', centurion: './assets/cent_skinned.glb', villainA: './assets/villain_a_skinned.glb', villainB: './assets/villain_b_skinned.glb', swat: './assets/swat_skinned.glb', blackFeud: './assets/black_feud_skinned.glb', villainC: './assets/thrug_skinned.glb', nolan: './assets/nolan_skinned.glb' };
 // Same models with the textures re-encoded as KTX2 / Basis (GPU-compressed: ~1/4 - 1/8 of the texture memory). Built from the files above by
 // tools/ktx2/convert_all.sh (the originals are untouched). If one fails to load (no transcoder / unsupported browser) the original is used;
 // add ?nokx to the URL to skip them entirely.
@@ -261,6 +266,7 @@ const MODEL_FILES = {
   swat: [], // (rigged GLB only: no static fallback; the squad just doesn't spawn if it fails to load)
   blackFeud: [], // (rigged GLB only: if it fails, prepareBlackFeud falls back to the recoloured Villain A clone)
   villainC: [], // (rigged GLB only: if it fails, adoptThrugModel falls back to the Villain A shader clone)
+  nolan: [], // (rigged GLB only: if it fails, Nolan stays out of the roster)
 };
 
 function prepareMeshes(root) {
@@ -910,7 +916,7 @@ export class Hero {
     if (this.jetSrc && this.anim.hand) { this.jetSrc[0][0] = this.anim.hand.sides.R.jet; this.jetSrc[1][0] = this.anim.hand.sides.L.jet; }
     this.anim.shoulder = buildShoulderLayer(B, lod0, root, this.def); // corrective shoulder morphs (+ optional clavicle lift); null when the GLB has none
     mixer.update(0); this.anim.rag = buildRagdoll(B, root, clips);
-    const BM = this.def.villain ? null : BEAM_MOVES[this.def.style]; // villains have no beams
+    const BM = (this.def.villain || this.def.noSpecial) ? null : BEAM_MOVES[this.def.style]; // villains have no beams (nor Nolan: no special move)
     if (BM && B('head')) {
       const head = B('head'), fire = this.def.style === 'fire';
       if (fire) this.mouth = findMouth(scene, head, root); else this.eyes = findEyes(scene, head, root);
@@ -1259,7 +1265,7 @@ export class Hero {
       this.aimBone(B('upper_arm.L'), L.up, att); this.aimBone(B('forearm.L'), L.fo, att);
     } else if (att > 0) {
       this.rig.root.updateMatrixWorld(true);
-      const spin = act?.mode === 'spin', thrug = this.key === 'villainC', bh = act?.mode === 'backhand', toss = thrug && act?.mode === 'toss' && !!this.grabbing;
+      const spin = act?.mode === 'spin', thrug = this.key === 'villainC' || !!this.def.neckToss /* Nolan: Thrug's one-handed throat hold + neck toss */, bh = act?.mode === 'backhand', toss = thrug && act?.mode === 'toss' && !!this.grabbing;
       // gripping arm (right): extended up and forward at the victim's throat.
       // Thrug's hold is a locked-out one-handed throat grab (free arm clearly away from the neck) so he reads stronger.
       let grip = thrug
@@ -1992,7 +1998,7 @@ export class Hero {
   // Ally or enemy Thrug, Tiger, and villains A/B stay silent, like every other non-player flyer. Playable Villain A / B
   // (the dedicated _playableVert bodies) get the same wind when you control them; enemy A / B never do.
   usesFlightWind() {
-    return this.visibleFlag && this.def.style !== 'fire' && (this.key === 'centurion' || this.key === 'villainC' || !!this._playableVert);
+    return this.visibleFlag && this.def.style !== 'fire' && (this.key === 'centurion' || this.key === 'nolan' || this.key === 'villainC' || !!this._playableVert);
   }
   windAudio(fly) {
     // isPlayer !== false is a safety net so a stale audioHero after a swap cannot let ally/enemy Thrug drive the loop.

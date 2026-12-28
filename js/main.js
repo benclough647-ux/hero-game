@@ -114,11 +114,12 @@ const ENEMY_OPTIONS = [
   // All-selectable roster (Ben, 28 Dec): every playable character can be the enemy (alone; Enemy Number does not apply)
   { key: 'centurion', label: 'Centurion' },
   { key: 'blackFeud', label: 'Black Feud' },
+  { key: 'nolan', label: 'Nolan' },
   { key: 'villainA', label: 'Villain A' }, // one Vertrumite A (the 'Vertrumites' option above still mixes A and B)
   { key: 'villainB', label: 'Villain B' },
 ];
-const HERO_FOE_KEYS = ['tiger', 'centurion', 'blackFeud']; // enemies that are a dedicated clone of a hero body
-const SOLO_ENEMY = ['cycle', 'swat', 'tiger', 'centurion', 'blackFeud']; // Enemy Number does not apply
+const HERO_FOE_KEYS = ['tiger', 'centurion', 'blackFeud', 'nolan']; // enemies that are a dedicated clone of a hero body
+const SOLO_ENEMY = ['cycle', 'swat', 'tiger', 'centurion', 'blackFeud', 'nolan']; // Enemy Number does not apply
 let tigerFoe = null; // the ONE enemy Temper Tiger body (a skeleton clone of the loaded Tiger, created the first time Enemy is picked, parked when Ally)
 const heroFoes = {}; // enemy Centurion / Black Feud bodies (same idea as tigerFoe: one skeleton clone each, made on first pick, parked when not chosen)
 const allyClones = {}; // ally bodies used only when the canonical body of that character is already your character (e.g. ally Tiger while you play Tiger)
@@ -315,12 +316,14 @@ preloadHeroModels((p, url) => {
   }
   preparePlayableThrug();
   prepareBlackFeud();
+  prepareNolan();
   preparePlayableVertrumites();
   markReady(fallback);
 }).catch(err => {
   console.warn('Hero model preload failed, using primitives', err);
   preparePlayableThrug();
   prepareBlackFeud();
+  prepareNolan();
   preparePlayableVertrumites();
   markReady(true);
 });
@@ -428,6 +431,7 @@ function keepAssets() {
   addRoot(modelCache?.villainA?.skinned?.scene); addRoot(modelCache?.villainB?.skinned?.scene);
   for (const v of villains) if (!v.disposed && !v._waveClone && !v._extra) addRoot(v.rig?.root);
   if (villainC?.rig?.root) addRoot(villainC.rig.root);
+  if (nolan?.rig?.root) addRoot(nolan.rig.root); addRoot(modelCache?.nolan?.skinned?.scene);
   const t = thrugSharedAssets(); for (const g of t.geos) k.geos.add(g); for (const x of t.texs) k.texs.add(x); for (const m of t.mats) k.mats.add(m);
   return k;
 }
@@ -501,6 +505,25 @@ function prepareBlackFeud() {
   heroes.push(F);
   blackFeud = F;
   return F;
+}
+// Nolan (Ben t336u): playable character + ally from boot. His own GLB (Centurion's rig, recoloured suit, Vertrumite head), adopted
+// directly like Tiger / Centurion (his canonical body is never an enemy; enemy / ally-mirror Nolan are dedicated clones). Centurion's moves, no special move,
+// Thrug's neck-hold toss (def.noSpecial / def.neckToss in heroes.js).
+let nolan = null;
+function prepareNolan() {
+  if (nolan && !nolan.disposed) return nolan;
+  const src = modelCache?.nolan?.skinned;
+  if (!src) return null; // no GLB: he stays out of the roster
+  const N = new Hero('nolan', scene, fx);
+  if (!N.adoptModels({ skinned: src })) return null;
+  N.setQuality?.(quality.preset);
+  if (gpuProfile.safe) eachTexture(N.rig.root, t => capTexture(t, gpuProfile.texCap));
+  noShadows(N.rig.root);
+  N.isPlayer = false; N.playable = true; N.parked = true; N.ko = false; N.setVisible(false);
+  N.pos.copy(heroes[0].pos);
+  heroes.push(N);
+  nolan = N;
+  return N;
 }
 function thrugInUse() { return heroes[idx] === villainC || ally === villainC; } // (an ally Thrug clone is a separate body, so the canonical one can still be the enemy)
 // Thrug is selectable as a character and as an ally from boot, not only after the first defeat.
@@ -779,7 +802,7 @@ function reconcileEnemies(P) {
       if (!e) break; extraVerts.push(e);
     }
     wave = 'ab'; cSpawned = false;
-  } else if (enemySelect === 'centurion' || enemySelect === 'blackFeud') {
+  } else if (enemySelect === 'centurion' || enemySelect === 'blackFeud' || enemySelect === 'nolan') {
     for (const e of [...extraVerts]) retire(e);
     disposeSwatSquad(); parkEnemyThrug();
     useStarter(A, false, P); useStarter(B, false, P);
@@ -1152,7 +1175,7 @@ window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, ge
   spawnSwatSquad: (n = SWAT_SQUAD) => spawnSwatSquad(heroes[idx], n, true), startSwatWave: () => startSwatWave(heroes[idx]), get swat() { return swatSquad; }, get swatQueued() { return swatQueue.length; },
   openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect, get tigerFoe() { return tigerFoe; }, get enemyCount() { return enemyCount; }, setEnemyCount, MAX_ENEMIES, thrugKitStats, keepAssets,
   get heroFoes() { return heroFoes; }, get allyClones() { return allyClones; }, allyChoices, rosterKeys: () => playableRoster().map(h => h.key), enemyOptions: () => ENEMY_OPTIONS.map(o => o.key),
-  gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; }, get blackFeud() { return blackFeud; }, prepareBlackFeud,
+  gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; }, get blackFeud() { return blackFeud; }, prepareBlackFeud, get nolan() { return nolan; }, prepareNolan,
   spawnTestEnemy() {
     if (!modelCache?.villainA?.skinned) return null;
     const e = new Hero('villainA', scene, fx);
