@@ -2032,7 +2032,10 @@ export class Combat {
     N.wp = null; N.path = []; N.stuckT = 0; N.px = null; N.noProg = false; N.bestD = Infinity; N.farT = 0; N.cool = 0.6;
     return true;
   }
-  bfRoute(sx, sz, tx, tz) { // visibility graph: start, target and the street corners of nearby buildings; Dijkstra; returns waypoints after the start
+  bfRoute(sx, sz, tx, tz) { // visibility graph: start, target and the street corners of nearby buildings; A*; returns waypoints after the start
+    // Every edge is checked with bfClear(..., 0.8), which samples both ends, so if the start or the target itself is solid
+    // no edge can leave the start / reach the target: the search would test every pair of corners (hundreds of ms) and still fail.
+    if (this.bfSolid(sx, sz, 0.8) || this.bfSolid(tx, tz, 0.8)) return [];
     const M = 3.0, R = 170, nodes = [{ x: sx, z: sz }, { x: tx, z: tz }], boxes = [];
     const mx = (sx + tx) / 2, mz = (sz + tz) / 2;
     for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) for (const b of this.city.boxesNear(mx + dx * 80, mz + dz * 80)) if (!boxes.includes(b)) boxes.push(b);
@@ -2047,20 +2050,32 @@ export class Combat {
         nodes.push({ x: cx, z: cz });
       }
     }
-    const n = nodes.length, dist = new Array(n).fill(Infinity), prev = new Array(n).fill(-1), done = new Array(n).fill(false);
-    dist[0] = 0;
-    for (let it = 0; it < n; it++) {
-      let u = -1; for (let i = 0; i < n; i++) if (!done[i] && (u < 0 || dist[i] < dist[u])) u = i;
-      if (u < 0 || dist[u] === Infinity || u === 1) break;
-      done[u] = true;
+    // A* (straight-line heuristic, lazy binary heap): same shortest path as Dijkstra, but corners are expanded toward the
+    // target first, so far fewer expensive bfClear line checks (hundreds of corners in dense blocks).
+    const n = nodes.length, dist = new Float64Array(n).fill(Infinity), prev = new Int32Array(n).fill(-1), done = new Uint8Array(n), f = new Float64Array(n);
+    const heur = i => Math.hypot(nodes[i].x - tx, nodes[i].z - tz);
+    const heap = [0];
+    const before = (a, b) => f[a] < f[b];
+    const push = i => { heap.push(i); let k = heap.length - 1; while (k > 0) { const p = (k - 1) >> 1; if (!before(heap[k], heap[p])) break; const t = heap[p]; heap[p] = heap[k]; heap[k] = t; k = p; } };
+    const pop = () => { const top = heap[0], last = heap.pop(); if (heap.length) { heap[0] = last; let k = 0; for (;;) { const l = 2 * k + 1, r = l + 1; let m = k; if (l < heap.length && before(heap[l], heap[m])) m = l; if (r < heap.length && before(heap[r], heap[m])) m = r; if (m === k) break; const t = heap[m]; heap[m] = heap[k]; heap[k] = t; k = m; } } return top; };
+    dist[0] = 0; f[0] = heur(0);
+    let found = false;
+    while (heap.length) {
+      const u = pop();
+      if (done[u]) continue; // stale heap entry
+      if (u === 1) { found = true; break; }
+      done[u] = 1;
       for (let v = 0; v < n; v++) { if (done[v] || v === u) continue;
         const w = Math.hypot(nodes[v].x - nodes[u].x, nodes[v].z - nodes[u].z); if (dist[u] + w >= dist[v]) continue;
         if (!this.bfClear(nodes[u].x, nodes[u].z, nodes[v].x, nodes[v].z, 0.8)) continue;
-        dist[v] = dist[u] + w; prev[v] = u; }
+        dist[v] = dist[u] + w; prev[v] = u; f[v] = dist[v] + heur(v); push(v); }
     }
-    if (prev[1] < 0) return [];
+    if (!found) return [];
     const out = []; for (let v = 1; v !== 0 && v >= 0; v = prev[v]) out.push(nodes[v]);
-    out.reverse(); if (out.length && Math.hypot(out[out.length - 1].x - tx, out[out.length - 1].z - tz) < 0.01) out.pop();
+    out.reverse();
+    // the target is the last waypoint only when the straight line to it is clear: keep it then (a direct route), otherwise the
+    // caller's line-of-sight check takes over once the last corner is reached. Popping it made a direct route look like "no route".
+    if (out.length > 1 && Math.hypot(out[out.length - 1].x - tx, out[out.length - 1].z - tz) < 0.01) out.pop();
     return out;
   }
   bfNavigate(dt, h, inp, target) {
@@ -2079,14 +2094,19 @@ export class Combat {
     let wp = N.wp;
     if (wp && Math.hypot(wp.x - hx, wp.z - hz) < 2.5) { N.path.shift(); wp = N.wp = N.path[0] || null; }
     if (wp && (!this.bfClear(hx, hz, wp.x, wp.z, 0.7) || this.t - N.pathT > 1.0 || Math.hypot(tx - N.tx, tz - N.tz) > 12)) wp = null;
+    if (!wp && N.fb && this.t - N.pathT < 0.5 && Math.hypot(tx - N.tx, tz - N.tz) <= 12) { // last search found no route: keep sliding sideways briefly instead of searching again
+      const fx = (tx - hx) / (D || 1), fz = (tz - hz) / (D || 1), sd = N.side || 1;
+      wp = N.wp = N.fb = { x: hx + fx * 4 - fz * sd * 12, z: hz + fz * 4 + fx * sd * 12 };
+    }
     if (!wp) {
       N.path = this.bfRoute(hx, hz, tx, tz); N.pathT = this.t; N.tx = tx; N.tz = tz;
       wp = N.wp = N.path[0] || null;
+      N.fb = null;
       if (!wp) { // no route found: slide sideways along whichever side is clearer
         const fx = (tx - hx) / (D || 1), fz = (tz - hz) / (D || 1);
         const sideClear = (sd) => { let k = 0; for (let q = 2; q <= 16; q += 2) { if (this.bfSolid(hx - fz * sd * q, hz + fx * sd * q, 1.0)) break; k = q; } return k; };
         if (!N.side) N.side = sideClear(1) >= sideClear(-1) ? 1 : -1;
-        wp = { x: hx + fx * 4 - fz * N.side * 12, z: hz + fz * 4 + fx * N.side * 12 };
+        wp = N.wp = N.fb = { x: hx + fx * 4 - fz * N.side * 12, z: hz + fz * 4 + fx * N.side * 12 }; // remembered, so a failed search is not rebuilt every frame
       }
     }
     this.bfSteerDir(h, inp, wp.x - hx, wp.z - hz);
