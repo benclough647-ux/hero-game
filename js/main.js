@@ -111,8 +111,17 @@ const ENEMY_OPTIONS = [
   { key: 'villainC', label: 'Thrug' },
   { key: 'swat', label: 'SWAT' }, // a squad of 8 on foot (Enemy Number does not apply)
   { key: 'tiger', label: 'Temper Tiger' }, // the enemy Temper Tiger (alone; Enemy Number does not apply)
+  // All-selectable roster (Ben, 28 Dec): every playable character can be the enemy (alone; Enemy Number does not apply)
+  { key: 'centurion', label: 'Centurion' },
+  { key: 'blackFeud', label: 'Black Feud' },
+  { key: 'villainA', label: 'Villain A' }, // one Vertrumite A (the 'Vertrumites' option above still mixes A and B)
+  { key: 'villainB', label: 'Villain B' },
 ];
+const HERO_FOE_KEYS = ['tiger', 'centurion', 'blackFeud']; // enemies that are a dedicated clone of a hero body
+const SOLO_ENEMY = ['cycle', 'swat', 'tiger', 'centurion', 'blackFeud']; // Enemy Number does not apply
 let tigerFoe = null; // the ONE enemy Temper Tiger body (a skeleton clone of the loaded Tiger, created the first time Enemy is picked, parked when Ally)
+const heroFoes = {}; // enemy Centurion / Black Feud bodies (same idea as tigerFoe: one skeleton clone each, made on first pick, parked when not chosen)
+const allyClones = {}; // ally bodies used only when the canonical body of that character is already your character (e.g. ally Tiger while you play Tiger)
 const extraVerts = []; // Vertrumites beyond the canonical A (slot 0) and B (slot 1): SkeletonUtils clones in slot order (2, 3, 4)
 let menuOpen = false, pausedByMenu = false, menuCursor = 0, menuRepeat = 0, menuStick = 0;
 
@@ -336,7 +345,9 @@ function switchHero(toKey) {
   b.pos.copy(a.pos); b.vel.copy(a.vel); b.yaw = a.yaw; b.state = a.state; b.charge = 0; b.flyBlend = a.flyBlend; b.hp = a.hp; b.ko = a.ko; b.koT = a.koT;
   b.ragdoll = a.ragdoll; if (!b.ragdoll) b.rig.body.rotation.set(0, 0, 0);
   a.ragdoll = null; a.dodge = null; a.rig.body.rotation.set(0, 0, 0); a.silence?.();
-  if (ally === b) { ally = a; combat.ally = a; a.parked = false; a.isPlayer = false; a.setVisible(true); }
+  if (ally === b) { // (an ally clone of b is a separate body, so it simply stays your ally)
+    ally = a; combat.ally = a; a.parked = false; a.isPlayer = false; a.setVisible(true);
+  }
   else { a.setVisible(false); a.parked = true; }
   b.parked = false; b.setVisible(true); b.isPlayer = true;
   idx = heroes.indexOf(b);
@@ -345,17 +356,67 @@ function switchHero(toKey) {
   hud.say(`You: ${b.def.name}`);
 }
 function setCharacter(key) { switchHero(key); }
+function parkAllyBody(h) {
+  if (!h) return;
+  if (h.grabbing) combat.releaseGrab(h);
+  if (h.legGrabbing) combat.releaseLeg(h);
+  if (h.legGrabbedBy) combat.releaseLeg(h.legGrabbedBy);
+  h.action = null; h.setVisible(false); h.parked = true; h.silence?.();
+}
+// The canonical playable body for a roster key (the one in `heroes`), or null.
+function canonBody(key) { return heroes.find(h => h.key === key && !h.disposed && !h._allyClone) || null; }
+function isLiveEnemy(h) { return !!h && villains.includes(h) && !h.disposed && !h.parked && !h.playable; }
+// Ally clone: a SkeletonUtils clone of the loaded model (shared geometry / textures / materials, no new download), made the
+// first time that character is picked as ally while you are playing it, kept parked afterwards and reused.
+function ensureAllyClone(key) {
+  const c = allyClones[key]; if (c && !c.disposed) return c;
+  let src = null;
+  if (key === 'villainC') src = modelCache?.villainC?.skinned || modelCache?.villainA?.skinned;
+  else if (key === 'blackFeud') src = modelCache?.blackFeud?.skinned || modelCache?.villainA?.skinned;
+  else src = modelCache?.[key]?.skinned;
+  if (!src) return null;
+  const h = new Hero(key, scene, fx);
+  const cloned = cloneSkinnedGltf(src);
+  if (key === 'villainC') applyVillainCLook(cloned.scene);
+  if (key === 'blackFeud') applyBlackFeudLook(cloned.scene);
+  if (!h.adoptModels({ skinned: cloned })) return null;
+  const base = canonBody(key);
+  if (base) { h.def = { ...h.def, hp: base.maxHp }; h.hp = h.maxHp = base.maxHp; }
+  h.setQuality?.(quality.preset);
+  if (gpuProfile.safe) eachTexture(h.rig.root, t => capTexture(t, gpuProfile.texCap));
+  noShadows(h.rig.root);
+  if (key === 'villainC') h.rig.root.traverse(o => { if (/cape/i.test(o.name || '')) o.visible = false; });
+  h._allyClone = true; h.isPlayer = false; h.playable = true; h.parked = true; h.ko = false; h.setVisible(false);
+  if (!everyone.includes(h)) everyone.push(h);
+  combat.brainOf(h);
+  allyClones[key] = h;
+  return h;
+}
+// Ally choices: every roster character (including the one you play: that one uses an ally clone), as { key, name }.
+function allyChoices() {
+  const seen = new Set(), out = [];
+  for (const h of playableRoster()) { if (seen.has(h.key)) continue; seen.add(h.key); out.push({ key: h.key, name: h.def.name }); }
+  return out;
+}
 function setAlly(key) {
   const P = heroes[idx];
-  if (ally && ally !== P) { ally.setVisible(false); ally.parked = true; ally.silence?.(); }
+  if (ally && ally !== P) parkAllyBody(ally);
   if (!key) { ally = null; combat.ally = null; hud.say('No ally'); return; }
-  const h = playableRoster('ally').find(x => x.key === key);
-  if (!h || h === P) { ally = null; combat.ally = null; return; }
-  ally = h; h.parked = false; h.isPlayer = false; h.playable = h.key === 'villainC' ? true : h.playable;
+  if (!allyChoices().some(c => c.key === key)) { ally = null; combat.ally = null; return; }
+  const canon = canonBody(key);
+  let h = null;
+  // Use the canonical body unless it is you, or it is currently an enemy in the fight (canonical Thrug during a Thrug wave).
+  if (canon && canon !== P && !isLiveEnemy(canon) && canon.playable !== false) h = canon;
+  else h = ensureAllyClone(key);
+  if (!h) { // no model for a clone: fall back to the old rule (no ally)
+    ally = null; combat.ally = null; return;
+  }
+  ally = h; h.parked = false; h.isPlayer = false; h.playable = true;
+  h.ko = false; h.hp = h.maxHp; h.action = null; h.ragdoll = null;
   combat.ally = h; combat.brainOf(h);
   const off = new THREE.Vector3(Math.cos(P.yaw + 1.15) * 8, 0, Math.sin(P.yaw + 1.15) * 8);
   combat.reset(h, P.pos.clone().add(off).setY(Math.max(P.pos.y, city.heightAt(P.pos.x + off.x, P.pos.z + off.z))));
-  h.state = P.state === 'ground' ? 'ground' : 'fly';
+  h.state = P.state === 'ground' || h.def.noFly ? 'ground' : 'fly';
   h.setVisible(true);
   hud.say(`Ally: ${h.def.name}`);
 }
@@ -441,7 +502,7 @@ function prepareBlackFeud() {
   blackFeud = F;
   return F;
 }
-function thrugInUse() { return heroes[idx] === villainC || ally === villainC; }
+function thrugInUse() { return heroes[idx] === villainC || ally === villainC; } // (an ally Thrug clone is a separate body, so the canonical one can still be the enemy)
 // Thrug is selectable as a character and as an ally from boot, not only after the first defeat.
 // He stays parked (and out of the enemy list) until the player picks him or the A+B wave ends.
 function preparePlayableThrug() {
@@ -467,7 +528,7 @@ function preparePlayableThrug() {
 // the same no-sharing rule as Thrug's wave clone. Moveset is the villain kit (punch, grab / tackle, flight, sonic boom,
 // no beams) run through the player / ally paths like playable Thrug: playable = true, so no 1.2 s telegraph and no
 // enemy-only tuning; 3000 HP like every playable hero.
-const VERT_PLAYABLE = { villainA: ['character'], villainB: ['ally'] }; // add 'ally' / 'character' to open a slot
+const VERT_PLAYABLE = { villainA: ['character', 'ally'], villainB: ['character', 'ally'] }; // all-selectable roster: both Vertrumites as Character and as Ally
 const playableVerts = {};
 function preparePlayableVertrumites() {
   for (const [key, roles] of Object.entries(VERT_PLAYABLE)) {
@@ -688,6 +749,7 @@ function labelEnemies() { // "THRUG 2" ... only when there is more than one of a
 function reconcileEnemies(P) {
   const n = Math.max(1, Math.min(MAX_ENEMIES, enemyCount | 0));
   if (tigerFoe && !tigerFoe.disposed && !tigerFoe.parked && enemySelect !== 'tiger') parkOut(tigerFoe); // any other enemy choice removes the enemy Tiger
+  for (const [k, f] of Object.entries(heroFoes)) if (f && !f.disposed && !f.parked && enemySelect !== k) parkOut(f); // same for an enemy Centurion / Black Feud
   if (enemySelect === 'cycle') {
     for (const e of [...extraVerts]) retire(e);
     restoreNormalCycle(P); return;
@@ -697,7 +759,7 @@ function reconcileEnemies(P) {
     disposeSwatSquad(); parkEnemyThrug();
     const A0 = starterOf('villainA'), B0 = starterOf('villainB');
     useStarter(A0, false, P); useStarter(B0, false, P);
-    if (ally && ally.key === 'tiger' && ally !== P) setAlly(null); // the real Tiger cannot also be on your side
+    // (all-selectable roster: an ally Tiger stays; the enemy Tiger is a separate clone body)
     if (!placeTigerFoe(P)) hud.say('Enemy Tiger unavailable (model not loaded)');
     wave = 'ab'; cSpawned = false; labelEnemies(); return;
   }
@@ -714,6 +776,25 @@ function reconcileEnemies(P) {
     while (extraVerts.length > need) retire(extraVerts[extraVerts.length - 1]);
     while (extraVerts.length < need) {
       const slot = extraVerts.length + 2, e = spawnExtraVertrumite(slot % 2 === 0 ? 'villainA' : 'villainB', P, slot, n);
+      if (!e) break; extraVerts.push(e);
+    }
+    wave = 'ab'; cSpawned = false;
+  } else if (enemySelect === 'centurion' || enemySelect === 'blackFeud') {
+    for (const e of [...extraVerts]) retire(e);
+    disposeSwatSquad(); parkEnemyThrug();
+    useStarter(A, false, P); useStarter(B, false, P);
+    if (!placeHeroFoe(enemySelect, P)) hud.say('Enemy ' + enemyOptionLabel() + ' unavailable (model not loaded)');
+    wave = 'ab'; cSpawned = false;
+  } else if (enemySelect === 'villainA' || enemySelect === 'villainB') {
+    // one Vertrumite kind only: its starter body in slot 0, extras of the same kind for Enemy Number > 1
+    parkEnemyThrug();
+    const me = enemySelect, other = me === 'villainA' ? 'villainB' : 'villainA';
+    useStarter(starterOf(other), false, P);
+    useStarter(starterOf(me), true, P, 0, n);
+    for (const e of [...extraVerts]) if (e.key !== me) retire(e);
+    while (extraVerts.length > n - 1) retire(extraVerts[extraVerts.length - 1]);
+    while (extraVerts.length < n - 1) {
+      const slot = extraVerts.length + 1, e = spawnExtraVertrumite(me, P, slot, n);
       if (!e) break; extraVerts.push(e);
     }
     wave = 'ab'; cSpawned = false;
@@ -743,6 +824,7 @@ function setEnemySelect(key) {
   enemySelect = key;
   reconcileEnemies(heroes[idx]);
   if (key === 'tiger') hud.say('Enemy: Temper Tiger');
+  else if (key !== 'cycle' && SOLO_ENEMY.includes(key)) hud.say('Enemy: ' + enemyOptionLabel(key));
   else if (key !== 'cycle') hud.say('Enemy: ' + enemyOptionLabel(key) + ' x' + enemyCount);
 }
 function setEnemyCount(k) {
@@ -774,13 +856,41 @@ function placeTigerFoe(P) {
   return e;
 }
 // (Enemy Temper Tiger is spawned / parked by reconcileEnemies when Select Enemy is set to / away from 'tiger'.)
+// ---- Enemy Centurion / Black Feud (all-selectable roster) ----
+// Same approach as the enemy Temper Tiger: ONE dedicated SkeletonUtils clone per character (shared geometry, textures and
+// materials with the loaded model: no second download, no duplicate textures), put in `villains` with playable = false so the
+// existing villain AI drives it (1.2 s telegraphed punch / grab / tackle mix). Your own / ally body of that character is never
+// reused, so the same character can be on both sides at once without shared state.
+function ensureHeroFoe(key) {
+  const f = heroFoes[key]; if (f && !f.disposed) return f;
+  let src = key === 'blackFeud' ? (modelCache?.blackFeud?.skinned || modelCache?.villainA?.skinned) : modelCache?.[key]?.skinned;
+  if (!src) return null;
+  const e = new Hero(key, scene, fx);
+  const cloned = cloneSkinnedGltf(src);
+  if (key === 'blackFeud') applyBlackFeudLook(cloned.scene);
+  if (!e.adoptModels({ skinned: cloned })) { e.disposeInstance(); return null; }
+  e.def = { ...e.def, villain: true, hp: 2500, grabSpeed: HERO_DEFS.villainC.grabSpeed }; e.hp = e.maxHp = 2500; // enemy tuning like the enemy Tiger
+  e.setQuality?.(quality.preset); noShadows(e.rig.root);
+  e._heroFoe = true; e._slot = 2; e.label = `${e.def.name} (ENEMY)`;
+  e.isPlayer = false; e.playable = false; e.parked = true; e.setVisible(false);
+  villains.push(e); everyone.push(e); combat.brainOf(e);
+  heroFoes[key] = e; return e;
+}
+function placeHeroFoe(key, P) {
+  const e = ensureHeroFoe(key); if (!e) return null;
+  e.parked = false; e.playable = false; e.isPlayer = false; e.ko = false; e.hp = e.maxHp;
+  e.setVisible(true);
+  combat.reset(e, P.pos); combat.respawnNear(e, P, enemyAngle(P, 2, 3), 50);
+  if (e.def.noFly) e.state = 'ground';
+  return e;
+}
 function pauseRows() {
   const P = heroes[idx];
   return [
     { label: 'Character', value: P?.def?.name || '' },
     { label: 'Ally', value: ally && ally !== P ? ally.def.name : 'No ally' },
     { label: 'Select Enemy', value: enemyOptionLabel() },
-    { label: 'Enemy Number', value: String(enemyCount), disabled: enemySelect === 'cycle' || enemySelect === 'swat' || enemySelect === 'tiger' }, // applies to Vertrumites / Thrug only (SWAT is always 8)
+    { label: 'Enemy Number', value: String(enemyCount), disabled: SOLO_ENEMY.includes(enemySelect) }, // applies to Vertrumites / Thrug only (SWAT is always 8)
     { label: 'Resume', value: '' },
   ];
 }
@@ -805,17 +915,17 @@ function cycleArr(arr, cur, dir) {
   return arr[(i + dir + arr.length * 8) % arr.length];
 }
 function applyMenu(dir) { // dir -1 / +1 cycles the selected row; 0 confirms
-  const P = heroes[idx], chars = playableRoster('character'), allies = [null, ...playableRoster('ally').filter(h => h !== P && !(enemySelect === 'tiger' && h.key === 'tiger'))]; // (Enemy Tiger: the real Tiger is not offered as an ally)
+  const P = heroes[idx], chars = playableRoster('character'), allies = [null, ...allyChoices().map(c => c.key)]; // every roster character, including the one you play (ally clone)
   if (menuCursor === 0) {
     const next = cycleArr(chars, P, dir || 1); if (next && next !== P) switchHero(next.key);
   } else if (menuCursor === 1) {
-    const cur = ally && ally !== P ? ally : null;
+    const cur = ally && ally !== P ? ally.key : null;
     const next = cycleArr(allies, cur, dir || 1);
-    setAlly(next ? next.key : null);
+    setAlly(next || null);
   } else if (menuCursor === 2) {
     setEnemySelect(cycleArr(ENEMY_OPTIONS.map(o => o.key), enemySelect, dir || 1));
   } else if (menuCursor === 3) {
-    if (enemySelect !== 'cycle' && enemySelect !== 'swat') setEnemyCount(((enemyCount - 1 + (dir || 1) + MAX_ENEMIES * 4) % MAX_ENEMIES) + 1);
+    if (!SOLO_ENEMY.includes(enemySelect)) setEnemyCount(((enemyCount - 1 + (dir || 1) + MAX_ENEMIES * 4) % MAX_ENEMIES) + 1);
   } else if (dir === 0) closeMenu();
   hud.renderPause(menuState());
 }
@@ -1041,6 +1151,7 @@ window.__game = { heroes, villains, everyone, city, cam, combat, combatFrame, ge
   get modelCache() { return modelCache; }, disposeSwat: disposeSwatSquad,
   spawnSwatSquad: (n = SWAT_SQUAD) => spawnSwatSquad(heroes[idx], n, true), startSwatWave: () => startSwatWave(heroes[idx]), get swat() { return swatSquad; }, get swatQueued() { return swatQueue.length; },
   openMenu, closeMenu, handleMenuNav, applyMenu, menuState, get menuCursor() { return menuCursor; }, set menuCursor(v) { menuCursor = v; }, get unlockedC() { return cUnlocked; }, get spawnedC() { return cSpawned; }, get villainC() { return villainC; }, get ally() { return ally; }, get enemySelect() { return enemySelect; }, setEnemySelect, get tigerFoe() { return tigerFoe; }, get enemyCount() { return enemyCount; }, setEnemyCount, MAX_ENEMIES, thrugKitStats, keepAssets,
+  get heroFoes() { return heroFoes; }, get allyClones() { return allyClones; }, allyChoices, rosterKeys: () => playableRoster().map(h => h.key), enemyOptions: () => ENEMY_OPTIONS.map(o => o.key),
   gpuMemory, spawnVillainC: () => spawnVillainC(heroes[idx]), unlockVillainC, get wave() { return wave; }, get blackFeud() { return blackFeud; }, prepareBlackFeud,
   spawnTestEnemy() {
     if (!modelCache?.villainA?.skinned) return null;
