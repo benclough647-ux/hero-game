@@ -132,12 +132,14 @@ export class Destruction {
   // Every impact (ragdoll into a wall / the ground, slams, landings, lunges) comes through here. All of it scales
   // CONTINUOUSLY with the impact momentum (speed, heavier heroes pre-scaled by the caller): a bump puffs a little dust,
   // a sonic-speed hit throws a huge, long-lived plume, a shower of debris and a deep crater. Caps keep it affordable.
-  crash(p, normal, speed, kind = 'wall') {
+  crash(p, normal, speed, kind = 'wall', dustScale = 1) {
     if (!(speed >= CRASH.dustMin)) return 0;
     const pw = Math.min(CRASH.pwMax, speed / 100), g = Math.pow(pw, 0.75), m = this.mult, ground = kind === 'ground';
     const N = Math.round(Math.min(CRASH.dustCap, 3 + CRASH.dustK * g) * m);
     const sizeK = 0.25 + 0.55 * g, lifeK = 0.35 + 0.45 * g, velK = 0.3 + 0.55 * g;
+    let dustStart = this.plume.i;
     this.dustPlume(p, normal, g, kind, N, sizeK, lifeK, velK);
+    if (dustScale !== 1) this.scaleDust(dustStart, p, dustScale);
     const deb = speed < CRASH.debrisMin ? 0 : Math.round(Math.min(CRASH.debrisCap, 1 + CRASH.debrisK * g) * m);
     if (deb) this.debris(p, normal, g, deb);
     let r = 0, depth = 0;
@@ -147,10 +149,26 @@ export class Destruction {
       this.crater(p, normal, r, kind, depth);
     }
     let wave = 0;
-    if (ground && speed >= CRASH.debrisMin) { wave = this.dustShockwave(p, g, normal); }
+    if (ground && speed >= CRASH.debrisMin) {
+      dustStart = this.plume.i;
+      wave = this.dustShockwave(p, g, normal) * dustScale;
+      if (dustScale !== 1) this.scaleDust(dustStart, p, dustScale);
+    }
     this.lastCrash = { speed, pw, kind, dust: N, wave, dustSize: sizeK, dustLife: lifeK * 4.75, debris: deb, craterR: r, craterDepth: depth * r };
     this.crashCount = (this.crashCount || 0) + 1;
     return Math.max(pw, 1e-3);
+  }
+  // Enlarge an existing dust plume without changing its colour, surface orientation or particle count.
+  scaleDust(start, origin, scale) {
+    const pl = this.plume;
+    for (let k = start; k !== pl.i; k = (k + 1) % pl.max) {
+      const o = k * 3;
+      pl.pos[o] = origin.x + (pl.pos[o] - origin.x) * scale;
+      pl.pos[o + 1] = origin.y + (pl.pos[o + 1] - origin.y) * scale;
+      pl.pos[o + 2] = origin.z + (pl.pos[o + 2] - origin.z) * scale;
+      for (let a = 0; a < 3; a++) pl.vel[o + a] *= scale;
+      pl.s0[k] *= scale; pl.s1[k] *= scale;
+    }
   }
   crashShake(pw) { return pw ? Math.min(1.3, 0.05 + 0.32 * Math.pow(pw, 0.8)) : 0; }
   dustPlume(p, n, g, kind, N, sizeK, lifeK, velK) {

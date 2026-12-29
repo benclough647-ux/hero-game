@@ -2123,7 +2123,7 @@ export class Hero {
         if (into > 60 && !wallRunHit && this.t - (this.lastCrashT ?? -9) > 0.35) {
           this.lastCrashT = this.t; const r = 0.35 * (fire ? 1.53 : 1);
           const hp = V(this.pos.x - nx * r, this.pos.y + 1.0, this.pos.z - nz * r), n = V(nx, 0, nz);
-          const pw = this.fx.crash(hp, n, momentumSpeed(into, d.mass), 'wall'); this.fx.impact(hp, n, Math.min(2, into / 100), false); Hero.onCrash?.(hp, this.fx.crashShake(pw));
+          const pw = this.fx.crash(hp, n, momentumSpeed(into, d.mass), 'wall', Hero.crashDustScale?.(this, into) || 1); this.fx.impact(hp, n, Math.min(2, into / 100), false); Hero.onCrash?.(hp, this.fx.crashShake(pw));
         }
       }
       if (this.pos.y <= floor) {
@@ -2216,8 +2216,9 @@ export class Hero {
     this.lastLanding = { impact, hs, mom, boom, dur: boom ? this.landDur : 0, t: this.t };
     const g = this.pos.clone();
     const surfaceN = surfaceNormalAt(city && typeof city.heightAt === 'function' ? city : null, g);
-    if (mom > 14) this.fx.shockwaveSurface(g, surfaceN, this.def.style === 'fire' ? 0xff7020 : 0xe8e2d0, Math.min(46, 4 + mom * 0.32)); // impact ring
-    const pw = this.fx.crash(g, surfaceN.clone(), mom, 'ground'); // dust + debris + crater, all scaled continuously
+    const fallDustScale = !wasFly && impact > 100 ? (Hero.crashDustScale?.(this, 0, true, preReentry, impact) || 1) : 1;
+    if (mom > 14) this.fx.shockwaveSurface(g, surfaceN, fallDustScale > 1 ? 0xe8e2d0 : this.def.style === 'fire' ? 0xff7020 : 0xe8e2d0, fallDustScale * Math.min(46, 4 + mom * 0.32)); // impact ring
+    const pw = this.fx.crash(g, surfaceN.clone(), mom, 'ground', fallDustScale); // dust + debris + crater, all scaled continuously
     if (pw) Hero.onCrash?.(g, this.fx.crashShake(pw));
     if (!wasFly && impact > 100) Hero.onHardFall?.(this, impact, preMul, preReentry);
   }

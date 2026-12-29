@@ -308,7 +308,7 @@ export class Effects {
     this.flash(p, 0xffb060, 40 * power + 20, 0.35);
   }
   // crash into a wall/ground at speed: lingering dust plume, debris chunks, persistent crater
-  crash(p, normal, speed, kind = 'wall') { return this.destruction.crash(p, normal, speed, kind); } // -> impact power (0 = nothing)
+  crash(p, normal, speed, kind = 'wall', dustScale = 1) { return this.destruction.crash(p, normal, speed, kind, dustScale); } // -> impact power (0 = nothing)
   crashShake(pw) { return this.destruction.crashShake(pw); }
   flash(p, color, intensity, dur = 0.25) { this.light.position.copy(p); this.light.color.setHex(color); this.light.intensity = Math.max(this.light.intensity, intensity * 8); this.lightT = dur; this.lightDur = dur; }
   // Cheap swirling gale (additive particles + a couple of spinning rings). No post-processing. Used by Villain C's tornado punch.
@@ -435,9 +435,10 @@ export class Effects {
   reentryImpact(pos, normal, intensity = 1) {
     const k = Math.max(0.4, Math.min(1.4, intensity));
     const n = normal && normal.lengthSq() > 1e-6 ? normal.clone().normalize() : UP.clone();
-    this.shockwaveOriented(pos.clone().addScaledVector(n, 0.35), n, 0xff8a2a, 42 + 34 * k, 0.65, 0.9);
-    if (n.y >= 0.9995) this.shockwave(pos.clone().setY(Math.max(0.15, pos.y)), 0xff6a18, 34 + 28 * k);
-    else this.shockwaveSurface(pos, n, 0xff6a18, 34 + 28 * k);
+    // Re-entry fire and sparks stay fiery; the impact rings remain dusty white and expand to twice the size.
+    this.shockwaveOriented(pos.clone().addScaledVector(n, 0.35), n, 0xe8e2d0, 2 * (42 + 34 * k), 0.65, 0.9);
+    if (n.y >= 0.9995) this.shockwave(pos.clone().setY(Math.max(0.15, pos.y)), 0xd8d0c0, 2 * (34 + 28 * k));
+    else this.shockwaveSurface(pos, n, 0xd8d0c0, 2 * (34 + 28 * k));
     this.flash(pos, 0xff7218, 125 * k, 0.42);
     const nF = Math.round(90 * k), nE = Math.round(60 * k);
     for (let i = 0; i < nF; i++) {

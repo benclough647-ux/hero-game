@@ -297,6 +297,7 @@ export class Combat {
     // faint yellow attack telegraph (glow on the villain; HUD draws a soft screen-edge tint). Xbox-safe: no post-processing.
     this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.ALLY_ATK = ALLY_ATK; this.ALLY_AI = ALLY_AI; this.VILLAIN_AI = VILLAIN_AI; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.C_GRAB_COUNTER = C_GRAB_COUNTER; this.C_ENEMY_DMG = C_ENEMY_DMG; this.C_ENEMY_KB = C_ENEMY_KB; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND; this.MOMENTUM = MOMENTUM;
     Hero.onHardFall = (h, impact, preMul, preReentry) => this.handleHardFall(h, impact, preMul, preReentry);
+    Hero.crashDustScale = (h, into, hardFall = false, preReentry = 0, impact = 0) => (hardFall ? Math.max(preReentry || 0, reentryForSpeed(impact)) > 0.05 : Math.max(h.reentry || 0, reentryForSpeed(into)) > 0.1) ? 2 : 1;
   }
   chooseAttack(r) { return chooseVillainAttack(r); }
   chooseAllyAttack(r) { return chooseAllyHeroAttack(r); }
@@ -743,14 +744,15 @@ export class Combat {
     const re = Math.max(victim.reentry || 0, reentryForSpeed(speed));
     const dmg = this.damage(victim, (6 + 0.36 * speed) * mm, att, 'building', { speed, momentumMul: mm, reentry: re });
     if (re > 0.1) this.fx.reentryImpact?.(hitPoint, normal, re);
-    const cpw = this.fx.crash(hitPoint.clone().setY(Math.max(0.5, hitPoint.y - 0.6)), normal, mom(speed, victim), 'wall');
+    const cpw = this.fx.crash(hitPoint.clone().setY(Math.max(0.5, hitPoint.y - 0.6)), normal, mom(speed, victim), 'wall', re > 0.1 ? 2 : 1);
     const pw = clamp(speed / 100, 0.4, 3);
     this.fx.impact(hitPoint, normal, pw, false);
     if (pw > 1.3) { this.fx.impact(hitPoint.clone().add(t4.set(0, 2.5, 0)), normal, pw * 0.6, false); this.fx.dustBurst(hitPoint.clone().setY(Math.max(0, hitPoint.y - 2)), 60 + speed * 0.3, 20 + speed * 0.1); }
     const secondary = hitPoint.clone().setY(Math.max(0, hitPoint.y - 1));
-    if (!normal || normal.clone().normalize().y >= 0.9995) this.fx.shockwave(secondary, 0xd8d0c0, Math.min(80, 8 + speed * 0.22));
-    else this.fx.shockwaveSurface(hitPoint, normal, 0xd8d0c0, Math.min(80, 8 + speed * 0.22));
-    this.fx.shockwaveOriented?.(hitPoint.clone().addScaledVector(normal, 0.3), normal, 0xfff0d8, Math.min(60, 6 + speed * 0.15), 0.6, 0.7);
+    const dustScale = re > 0.1 ? 2 : 1;
+    if (!normal || normal.clone().normalize().y >= 0.9995) this.fx.shockwave(secondary, 0xd8d0c0, dustScale * Math.min(80, 8 + speed * 0.22));
+    else this.fx.shockwaveSurface(hitPoint, normal, 0xd8d0c0, dustScale * Math.min(80, 8 + speed * 0.22));
+    this.fx.shockwaveOriented?.(hitPoint.clone().addScaledVector(normal, 0.3), normal, 0xfff0d8, dustScale * Math.min(60, 6 + speed * 0.15), 0.6, 0.7);
     this.shakeNear(hitPoint, Math.max(0.3, this.fx.crashShake(cpw)));
     this.releaseGrab(att);
     // rebound off the wall carries real momentum now (bounces down the street / into the next block)
@@ -1430,7 +1432,7 @@ export class Combat {
     this.releaseGrab(a); a.action = null; a.slamLean = 0; a.slamSpeed = 0;
     b.faceSlamPitch = undefined; b.pos.set(head.x, fl + 0.05, head.z); a.stompFollow = 0.28; // follow-through: hold the stomp pose a beat after impact
     const dmg = this.damage(b, Math.min(SLAM.dmgMax, SLAM.dmg0 + SLAM.dmgK * speed), a, 'faceSlam', { speed: Math.round(speed), cap: SLAM.dmgMax, height: +S.h0.toFixed(1) });
-    const cp = this.fx.crash(pt.clone(), surfaceN.clone(), mom(speed * 1.25, b), 'ground');
+    const cp = this.fx.crash(pt.clone(), surfaceN.clone(), mom(speed * 1.25, b), 'ground', heat > 0.1 ? 2 : 1);
     this.fx.destruction?.stompShockwave(pt.clone(), surfaceN); // brown dust shockwave, 3x the largest attack shockwave
     this.fx.dustBurst(pt, Math.round(80 + speed * SLAM.dustK), 18 + speed * 0.07);
     this.fx.shockwaveSurface(pt.clone().setY(fl + 0.1), surfaceN, 0x8a5a30, Math.min(90, 12 + speed * 0.22) * 3); // brown pressure ring, 3x
@@ -2144,16 +2146,18 @@ export class Combat {
           h.vel.copy(pre).addScaledVector(n, into * 1.4); // restitution 0.4
           h.vel.multiplyScalar(0.7); rd.av.multiplyScalar(-0.7).add(t4.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).multiplyScalar(6));
           const hp = V(h.pos.x - n.x * r, h.pos.y + 0.9, h.pos.z - n.z * r);
+          let wallReentry = false;
           if (into > 16) {
             const mm = Math.max(h.momentumMul || 1, momentumMulForSpeed(into));
             const re = Math.max(h.reentry || 0, reentryForSpeed(into));
+            wallReentry = re > 0.1;
             this.damage(h, 0.3 * into * mm, null, 'wall', { speed: into, momentumMul: mm, reentry: re });
             this.fx.impact(hp, n.clone(), clamp(into / 90, 0.3, 1.6), re > 0.1);
             h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
             if (re > 0.1) { this.fx.reentryImpact?.(hp, n.clone(), re); this.shakeNear(hp, 0.75 + 0.55 * re); }
           }
           if (into > 6 && this.t - (rd.lastCrashT ?? -9) > 0.3) { // dust / debris / crater all scale with the momentum into the wall
-            rd.lastCrashT = this.t; const cp = this.fx.crash(hp, n.clone(), mom(into, h), 'wall'); if (cp) this.shakeNear(hp, this.fx.crashShake(cp));
+            rd.lastCrashT = this.t; const cp = this.fx.crash(hp, n.clone(), mom(into, h), 'wall', wallReentry ? 2 : 1); if (cp) this.shakeNear(hp, this.fx.crashShake(cp));
           }
         }
       }
@@ -2176,13 +2180,13 @@ export class Combat {
           // glancing ground hits kick the body into a roll along the slide direction
           const lv = t4.copy(h.vel).applyAxisAngle(t1.set(0, 1, 0), -h.yaw), hs = Math.hypot(lv.x, lv.z);
           if (!firstGround && hs > 3) rd.av.add(t1.set(lv.z, 0, -lv.x).multiplyScalar(0.35 / 0.45)).add(t4.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).multiplyScalar(2));
-          const gs = Math.hypot(imp, Math.hypot(h.vel.x, h.vel.z) * 0.3), cp = this.fx.crash(h.pos.clone(), surfaceN.clone(), mom(gs, h), 'ground'); // continuous with momentum
+          const gs = Math.hypot(imp, Math.hypot(h.vel.x, h.vel.z) * 0.3), cp = this.fx.crash(h.pos.clone(), surfaceN.clone(), mom(gs, h), 'ground', imp > 30 && Math.max(h.reentry || 0, reentryForSpeed(imp)) > 0.1 ? 2 : 1); // continuous with momentum
           if (cp) this.shakeNear(h.pos, this.fx.crashShake(cp));
           if (imp > 30) {
             const mm = Math.max(h.momentumMul || 1, momentumMulForSpeed(imp));
             const re = Math.max(h.reentry || 0, reentryForSpeed(imp));
             this.damage(h, 0.15 * imp * mm, null, 'ground', { speed: imp, momentumMul: mm, reentry: re });
-            this.fx.shockwaveSurface(h.pos, surfaceN, re > 0.1 ? 0xff7a20 : 0xd8d0c0, Math.min(re > 0.1 ? 75 : 40, imp * (re > 0.1 ? 0.34 : 0.3)));
+            this.fx.shockwaveSurface(h.pos, surfaceN, 0xd8d0c0, (re > 0.1 ? 2 : 1) * Math.min(40, imp * 0.3));
             if (re > 0.1) { this.fx.reentryImpact?.(h.pos.clone(), surfaceN.clone(), re); this.shakeNear(h.pos, 0.8 + 0.6 * re); }
             h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
           }
@@ -2192,8 +2196,8 @@ export class Combat {
             const into = -h.vel.dot(surfaceN);
             if (surfaceN.y < 0.9995 && into > 30) {
               const re = Math.max(h.reentry || 0, reentryForSpeed(into));
-              this.fx.crash(h.pos.clone(), surfaceN.clone(), mom(into, h), 'ground');
-              this.fx.shockwaveSurface(h.pos, surfaceN, re > 0.1 ? 0xff7a20 : 0xd8d0c0, Math.min(re > 0.1 ? 75 : 40, into * (re > 0.1 ? 0.34 : 0.3)));
+              this.fx.crash(h.pos.clone(), surfaceN.clone(), mom(into, h), 'ground', re > 0.1 ? 2 : 1);
+              this.fx.shockwaveSurface(h.pos, surfaceN, 0xd8d0c0, (re > 0.1 ? 2 : 1) * Math.min(40, into * 0.3));
               if (re > 0.1) this.fx.reentryImpact?.(h.pos.clone(), surfaceN.clone(), re);
             }
           }
