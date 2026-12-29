@@ -1142,6 +1142,8 @@ function combatFrame(dt, inp) {
   combat.updateLock(dt, P, live, inp);
   const L = combat.lockTarget(); cam.lockTarget = L ? combat.chest(L, lockPt) : null;
   for (const h of [P, ...villains, ally].filter(Boolean)) if (!h.disposed && !free(h)) h.animate(h === P || h.tossRT ? dt : wdt, 0);
+  combat._headbuttHeroes = [P, ...villains, ally].filter(Boolean);
+  combat.attachHeadbutts();
   for (const v of villains) if (v.legGrabbing) combat.attachLeg(v); // leg grab: ankle pinned to the palm after both poses are evaluated
   if (ally?.legGrabbing) combat.attachLeg(ally);
   // KO / wave cycle: a starter only auto-respawns if the other is not in the fight (parked /

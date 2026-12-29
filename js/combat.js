@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { PLAYER_GRAB, FALL_PHYSICS, Hero } from './heroes.js';
+import { PLAYER_GRAB, FALL_PHYSICS, Hero, HEADBUTT, headbuttStrike } from './heroes.js';
 import { BoltBeam } from './blackfeud.js';
 import { surfaceNormalAt } from './effects.js';
 import { tigerTackleRoar, whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx, sonicBoomSound, firePunchSound } from './audio.js';
@@ -161,7 +161,7 @@ export const COUNTER = { invuln: 0.9,
   kick: { dur: 0.9, hitAt: 0.25, flipAt: 0.32, flipDur: 0.55, dmg: 38, speed: 230, up: 0.22, push: 22 },
   slam: { dur: 0.95, gripT: 0.12, liftT: 0.33, slamAt: 0.42, dmg: 24, down: 150, fwd: 8, radius: 1.25 },
   // Villain C (player): grabs the enemy's wrists and headbutts them. Knockback / momentum matches the kick counter.
-  headbutt: { dur: 0.85, gripT: 0.08, hitAt: 0.32, dmg: 38, speed: 230, up: 0.22, push: 18, hold: 1.15 } };
+  headbutt: { dur: 0.85, gripT: 0.08, hitAt: HEADBUTT.hitAt, dmg: 38, speed: 230, up: 0.22, push: 18, hold: 1.15 } };
 // X punch = lock-on lunge "Superman punch": dash at the rival (nearest in front within assist range/cone even without lock-on;
 // locked on = range up to max and perfect homing, unlocked = softer steering), lead a moving target, end in a heavy punch.
 // Range is capped (no teleport): a target beyond max gets a max-length lunge toward it. Lunges over superMin m use the
@@ -1634,7 +1634,12 @@ export class Combat {
     v.action = { type: 'counter', style, clip: style === 'kick' ? 'counter_kick' : 'counter_slam', t: 0, dur: C.dur, done: false, target: att };
     if (style === 'kick' && v.def.kickRate) v.action.rate = v.def.kickRate; // Black Feud: the same double kick, played kickRate x faster
     v.invulnT = COUNTER.invuln;
-    att.slammedBy = v; att.vel.set(0, 0, 0); att.state = 'air'; // the grabber is pinned (wrists caught / knees coming up) until the counter lands
+    att.slammedBy = v;
+    if (style === 'headbutt') {
+      v.action.headbuttFrom = att.pos.clone().sub(v.pos);
+      v.headbutt = { act: v.action, target: att, t: 0, fade: 1, saved: null };
+    } else v.headbutt = null;
+    att.vel.set(0, 0, 0); att.state = 'air'; // the grabber is pinned (wrists caught / knees coming up) until the counter lands
     this.fx.flash(this.chest(v, V()), v.def.style === 'fire' ? 0xff7020 : 0xfff0c0, 40, 0.2); this.burst(this.chest(v, V()), v, 30, 8);
     this.hud?.say(style === 'kick' ? 'COUNTER! Double kick' : style === 'headbutt' ? 'COUNTER! Headbutt' : 'COUNTER! Slam');
     this.stats.hits.push({ t: this.t, kind: 'counter', amount: 0, target: att.key, attacker: v.key, style });
@@ -1661,21 +1666,25 @@ export class Combat {
       }
       if (act.done && !act.flipped && act.t >= C.flipAt) { act.flipped = true; a.flip = { t: 0, dur: C.flipDur / (act.rate || 1), q0: new THREE.Quaternion() }; }
     } else if (act.style === 'headbutt') {
-      // hold the grabber by the wrists in front, then drive a headbutt
-      if (tgt.slammedBy === a && act.t < C.hitAt) {
-        const k = a.def.height / 1.83, hold = C.hold * k;
-        const u = clamp(act.t / C.hitAt, 0, 1);
-        tgt.pos.copy(a.pos).addScaledVector(F, hold); tgt.pos.y = a.pos.y + 1.15 * k;
+      // Pull the held target in by the wrists and line its face up with Thrug's forehead.
+      if (!act.done && tgt.slammedBy === a) {
         tgt.vel.set(0, 0, 0); tgt.yaw = a.yaw + Math.PI; tgt.state = 'air'; tgt.knockT = 0.2;
-        a.rig.body.rotation.x = -0.15 + 0.55 * u * u; // rear back, then snap forward at impact
+        this.placeHeadbuttTarget(a, tgt, act);
       }
       if (!act.done && act.t >= C.hitAt) {
-        act.done = true; tgt.slammedBy = null; a.rig.body.rotation.x = 0.55;
+        const contact = tgt.slammedBy === a;
+        act.done = true; tgt.slammedBy = null;
         const dir = F.clone(); dir.y += C.up; dir.normalize();
-        const hp = this.chest(tgt, V());
+        const points = a.headbuttContactPoints?.(tgt);
+        const hp = points ? points.a.clone() : this.chest(tgt, V());
         if (this.wouldFinish(a, tgt, C.dmg)) { this.startFinisher(a, tgt, C.dmg, 'counterHeadbutt'); return; }
         this.damage(tgt, C.dmg, a, 'counterHeadbutt', { speed: C.speed }); this.punchSfx(1, a, tgt);
         tgt.vel.copy(dir).multiplyScalar(C.speed / tgt.def.mass); this.startRagdoll(tgt, 13);
+        // Show the contact frame before the launched target travels away on the following frame.
+        if (contact && a.useSkin && tgt.useSkin) {
+          tgt.ragdoll.headbuttHold = true;
+          tgt.ragdoll.headbuttVisual = { attacker: a };
+        }
         this.fx.shockwaveOriented?.(hp, dir, 0xfff2c8, 34, 0.55, 0.85);
         this.fx.shockwave(hp.clone().setY(Math.max(0, hp.y - 1)), 0xe8e2d0, 26);
         this.fx.flash(hp, 0xfff0c0, 170, 0.4); this.burst(hp, a, 140, 28); this.shakeNear(hp, 0.9);
@@ -1699,6 +1708,86 @@ export class Combat {
     }
     if (act.t >= act.dur) { if (tgt.slammedBy === a) { tgt.slammedBy = null; tgt.slamPitch = 0; } a.action = null; }
   }
+
+  placeHeadbuttTarget(a, tgt, act, final = false) {
+    const k = a.def.height / 1.83, F = V(Math.sin(a.yaw), 0, Math.cos(a.yaw));
+    const hit = COUNTER.headbutt.hitAt;
+    const pts = a.headbuttContactPoints?.(tgt);
+    if (!pts) {
+      tgt.pos.copy(a.pos).addScaledVector(F, COUNTER.headbutt.hold * k);
+      tgt.pos.y = a.pos.y + (a.def.height - tgt.def.height) * .88;
+    } else {
+      const strike = act.done || act.t >= hit ? 1 : headbuttStrike(act.t);
+      const floor = this.city?.heightAt ? this.city.heightAt(tgt.pos.x, tgt.pos.z, .3) : 0;
+      const S = a.headbutt;
+      if (S && S.act === act) S.floor = (a.pos.y <= floor + .6 ? floor : null);
+      let desired = tgt.pos.clone().add(pts.a).sub(pts.b);
+      if (S && S.act === act && (final || act.t >= hit)) {
+        this.adjustHeadbuttGround(a, tgt, S);
+        const c = a.headbuttContactPoints(tgt);
+        desired = tgt.pos.clone().add(c.a).sub(c.b);
+      }
+      // Leave a readable gap during the wind-up; close it completely as the forehead snaps forward.
+      desired.addScaledVector(F, .62 * k * (1 - strike) - .012 * k * strike);
+      const u = clamp(act.t / COUNTER.headbutt.gripT, 0, 1);
+      const enter = act.done || act.t >= hit ? 1 : u * u * (3 - 2 * u);
+      if (act.headbuttFrom && enter < 1) {
+        const from = a.pos.clone().add(act.headbuttFrom);
+        tgt.pos.copy(from).lerp(desired, enter);
+      } else tgt.pos.copy(desired);
+    }
+    tgt.rig.root.position.copy(tgt.pos);
+    tgt.rig.root.rotation.y = tgt.yaw;
+    tgt.rig.root.updateMatrixWorld(true);
+  }
+  // On the ground, keep a taller target's feet out of the floor by raising Thrug's forehead strike.
+  adjustHeadbuttGround(a, tgt, S) {
+    if (!a.headbutt || S.floor == null) { S.lift = 0; return; }
+    if (!S.saved) return;
+    const height = lift => {
+      S.lift = lift;
+      a.headbuttPose(0, true);
+      const c = a.headbuttContactPoints(tgt);
+      return tgt.pos.y + c.a.y - c.b.y;
+    };
+    if (height(0) >= S.floor) { S.lift = 0; return; }
+    let lo = 0, hi = 1;
+    if (height(hi) <= S.floor) { height(hi); return; }
+    for (let i = 0; i < 7; i++) {
+      const mid = (lo + hi) / 2;
+      if (height(mid) < S.floor) lo = mid; else hi = mid;
+    }
+    height(hi);
+  }
+  // Final alignment after both characters' animations, including the actual rendered impact frame.
+  attachHeadbutts() {
+    const all = new Set([this.player, this.ally, ...(this.enemies || [])]);
+    for (const h of this._headbuttHeroes || []) all.add(h);
+    for (const a of all) {
+      if (!a?.headbutt || a.disposed) continue;
+      const S = a.headbutt, v = S.target;
+      a.headbuttPose(0, true);
+      if (!v || v.disposed) continue;
+      const impact = v.ragdoll?.headbuttVisual?.attacker === a;
+      const held = a.action === S.act && !S.act.done && v.slammedBy === a;
+      if (impact) {
+        if (S.victimSaved && S.victimSaved.anim === v.anim) {
+          v.rig.body.quaternion.copy(S.victimSaved.body);
+          v.rig.body.position.copy(S.victimSaved.pos);
+          for (const e of S.victimSaved.bones) e.b.quaternion.copy(e.q);
+        }
+        v.headbuttVictimPose();
+        v.recordHeadbuttBones();
+        this.placeHeadbuttTarget(a, v, S.act, true);
+        v.ragdoll.headbuttVisual = null;
+      } else if (held && a.headbutt) {
+        this.placeHeadbuttTarget(a, v, S.act, true);
+        S.victimSaved = { anim: v.anim, body: v.rig.body.quaternion.clone(), pos: v.rig.body.position.clone(),
+          bones: (v.anim?.bones || []).map(b => ({ b, q: b.quaternion.clone() })) };
+      }
+    }
+  }
+
   // Tiger's slam: the grabber is held by the wrists and swung from in front of Tiger up over his head
   slamCarry(a, v) {
     const act = a.action; if (!act || act.type !== 'counter') { v.slammedBy = null; return; }
@@ -2121,7 +2210,9 @@ export class Combat {
 
   // ---------- procedural ragdoll ----------
   ragdollStep(dt, h) {
-    const rd = h.ragdoll; rd.t += dt;
+    const rd = h.ragdoll;
+    if (rd.headbuttHold) { rd.headbuttHold = false; return; } // one rendered frame of headbutt contact
+    rd.t += dt;
     const r = 0.45 * h.def.height / 1.83;
     const fallSpd = Math.max(0, -h.vel.y);
     const gEff = fallSpd > MOMENTUM.fallBoostStart
@@ -2964,6 +3055,7 @@ export class Combat {
     this.reset(h, p); h.state = 'fly'; h.vel.set(0, 0, 0);
   }
   reset(h, p) {
+    h.headbutt = null; h.headbuttW = 0;
     this.clearStompReentry(h);
     if (h.legGrabbing) this.releaseLeg(h); if (h.legGrabbedBy) this.releaseLeg(h.legGrabbedBy);
     h.endSuper?.(); h.endSprint?.(); h.ko = false; h.hp = h.maxHp; h._recoverRoll = null; h._recoverT = 0; h._recoverTried = false; h.ragdoll = null; h.grabbedBy = null; h.grabbing = null; this.clearWarn(h); h.action = null; h.knockT = 0; h.landT = 0; h.legAlpha = undefined;

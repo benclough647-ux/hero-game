@@ -711,6 +711,72 @@ function buildHands(B, scene, A, k) {
 }
 
 const NECK_TOSS_DUR = 0.36; // matches NECK_TOSS.dur in combat.js (kept local to avoid an import cycle)
+
+// Thrug headbutt counter timing. The pose is procedural because Thrug has no counter_slam clip.
+export const HEADBUTT = { hitAt: 0.32, windAt: 0.19, recoverAt: 0.35, endAt: 0.72 };
+const hbClamp = x => Math.max(0, Math.min(1, x));
+const hbSmooth = x => { x = hbClamp(x); return x * x * (3 - 2 * x); };
+export function headbuttStrike(t) {
+  const u = hbClamp((t - HEADBUTT.windAt) / (HEADBUTT.hitAt - HEADBUTT.windAt));
+  return u * u * (2 - u); // accelerating snap into the impact
+}
+function headbuttPhase(t) {
+  if (t < HEADBUTT.windAt) return { back: hbSmooth(t / HEADBUTT.windAt), strike: 0 };
+  if (t < HEADBUTT.hitAt) { const e = headbuttStrike(t); return { back: 1 - e, strike: e }; }
+  return { back: 0, strike: 1 - hbSmooth((t - HEADBUTT.recoverAt) / (HEADBUTT.endAt - HEADBUTT.recoverAt)) };
+}
+
+// Cache forehead and face contact points from the actual skinned head, including Tiger's muzzle.
+function headbuttSurface(h) {
+  const A = h.anim, head = A?.B?.('head');
+  if (!head) return null;
+  if (A.headbuttSurface) return A.headbuttSurface;
+  const up = (A.headUpLocal || new THREE.Vector3(0, 1, 0)).clone();
+  const fw = (A.headForwardLocal || new THREE.Vector3(0, 0, 1)).clone();
+  const side = new THREE.Vector3().crossVectors(up, fw).normalize();
+  const pts = [];
+  for (const m of A.lod0 || []) {
+    if (!m.isSkinnedMesh || /lod1|cape/i.test(m.name) || m.userData.forceHidden) continue;
+    const hi = m.skeleton.bones.indexOf(head); if (hi < 0) continue;
+    const g = m.geometry, si = g.attributes.skinIndex, sw = g.attributes.skinWeight, pos = g.attributes.position;
+    if (!si || !sw || !pos) continue;
+    const toBone = new THREE.Matrix4().multiplyMatrices(m.skeleton.boneInverses[hi], m.bindMatrix);
+    for (let i = 0; i < pos.count; i++) {
+      let w = 0;
+      for (let k = 0; k < 4; k++) if (si.getComponent(i, k) === hi) w += sw.getComponent(i, k);
+      if (w < 0.6) continue;
+      const p = new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(toBone);
+      if (Number.isFinite(p.x + p.y + p.z)) pts.push(p);
+    }
+  }
+  let forehead = new THREE.Vector3(0, .15, .14), face = new THREE.Vector3(0, .12, .15);
+  if (pts.length > 10) {
+    let y0 = Infinity, y1 = -Infinity;
+    for (const p of pts) { const y = p.dot(up); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    const span = Math.max(.01, y1 - y0), tol = span * .10;
+    const pick = (fraction, widest = false) => {
+      const y = y0 + span * fraction;
+      let best = null, score = -Infinity;
+      for (const p of pts) {
+        const dy = Math.abs(p.dot(up) - y), dx = Math.abs(p.dot(side));
+        if (dx > span * .16) continue;
+        if (!widest && dy > tol) continue;
+        if (widest && (p.dot(up) < y0 + span * .35 || p.dot(up) > y0 + span * .75)) continue;
+        const sc = p.dot(fw) - (widest ? .12 * dy : 0);
+        if (sc > score) { score = sc; best = p; }
+      }
+      return best;
+    };
+    forehead = (pick(.67) || pts[0]).clone();
+    // Human targets meet forehead to forehead; Tiger receives the strike on the front of his muzzle.
+    face = (h.def.style === 'fire' ? pick(.40, true) : pick(.64))?.clone() || forehead.clone();
+    forehead.addScaledVector(side, -forehead.dot(side));
+    face.addScaledVector(side, -face.dot(side));
+  }
+  A.headbuttSurface = { head, forehead, face, up, fw };
+  return A.headbuttSurface;
+}
+
 export class Hero {
   static legacyRun = typeof location !== "undefined" && /[?&]oldrun\b/.test(location.search); // ?oldrun: the pre-t164u retargeted run clip (review / revert)
   static bodyShapeHooks = {}; // key -> { morphs, bones } for a later Thrug-only body shape; empty until dropped in
@@ -952,6 +1018,23 @@ export class Hero {
       root.updateMatrixWorld(true); // face direction in the head bone's frame (model faces +Z)
       this.anim.faceLocal = new THREE.Vector3(0, 0, 1).applyQuaternion(root.getWorldQuaternion(new THREE.Quaternion())).applyQuaternion(head.getWorldQuaternion(new THREE.Quaternion()).invert()).normalize();
     }
+    // Bind-space head axes, independent of the animation playing when the model is adopted.
+    {
+      const hb = B('head');
+      const m = lod0.find(o => o.isSkinnedMesh && o.skeleton.bones.includes(hb));
+      if (m) {
+        const hi = m.skeleton.bones.indexOf(hb);
+        const bind = new THREE.Matrix4().copy(m.bindMatrix).invert().multiply(new THREE.Matrix4().copy(m.skeleton.boneInverses[hi]).invert());
+        // Map mesh bind space into the model through the mesh's current transform.
+        root.updateMatrixWorld(true);
+        const meshToModel = new THREE.Matrix4().copy(model.matrixWorld).invert().multiply(m.matrixWorld);
+        const boneToModel = meshToModel.multiply(bind);
+        const q = new THREE.Quaternion(), p = new THREE.Vector3(), sc = new THREE.Vector3();
+        boneToModel.decompose(p, q, sc); q.invert();
+        this.anim.headUpLocal = new THREE.Vector3(0, 1, 0).applyQuaternion(q).normalize();
+        this.anim.headForwardLocal = new THREE.Vector3(0, 0, 1).applyQuaternion(q).normalize();
+      }
+    }
     this.useGLB = true; this.useSkin = true; this.hipH = hipH;
     if (this.def.style === 'fire') {
       if (!this.glow) this.glow = new THREE.PointLight(0xff6020, 0, 30, 1.5);
@@ -1029,6 +1112,11 @@ export class Hero {
       A.beamAct.setEffectiveWeight(A.beamW < 1e-3 ? 0 : A.beamW);
       const [l0, lp] = A.beamLoop, bt = act && act.beam ? act.t : l0 + lp; A.beamAct.time = bt < l0 ? bt : l0 + ((bt - l0) % lp);
     }
+    const hbSpine = this.headbuttSpine;
+    if (hbSpine) {
+      if (hbSpine.b.position.equals(hbSpine.last)) hbSpine.b.position.copy(hbSpine.pos);
+      this.headbuttSpine = null;
+    }
     A.mixer.update(dt);
     // three's PropertyMixer only writes a bone when the blended clip value CHANGES, so a held pose (driven clip at a fixed
     // time, end of a clamped clip) leaves last frame's procedural edits (wrist flex, arm aim, choke, ragdoll offsets) in the
@@ -1063,6 +1151,8 @@ export class Hero {
     if (A.hand) this.handLayer(dt, rd, act, tgt, sum);
     if (!rd && this.state === 'fly' && !(act && (act.type === 'punch' || act.type === 'tackle' || act.type === 'leggrab' || act.type === 'tornado')))
       this.applyFlyPoseHook();
+    if (this.headbutt) this.headbuttPose(dt, false);
+    if (this.slammedBy || rd?.headbuttVisual) this.headbuttVictimPose();
     for (const e of BQ) e.last.copy(e.b.quaternion); // what we left in each bone (compared after the next mixer update)
     // LOD: swap to the decimated meshes (same skeleton) when the camera is far
     if (A.lod1.length) {
@@ -2380,6 +2470,163 @@ export class Hero {
     r.head.rotation.x = -fb * 1.1;
     if (fire) this.fireFx(dt, fly); else this.windAudio(fly);
   }
+
+  // ---- Thrug headbutt counter: cock back, snap the upper body forward, recover ----
+  headbuttPose(dt = 0, refresh = false) {
+    const S = this.headbutt, A = this.anim;
+    if (!S || !A?.B) return;
+    const r = this.rig;
+    if (this.ragdoll || this.ko || this.grabbedBy || this.legGrabbedBy) {
+      this.headbutt = null; this.headbuttW = 0;
+      return;
+    }
+    if (this.action === S.act) S.t = S.act.t;
+    else {
+      if (!refresh) S.t += dt;
+      // Interrupted by another move: fade out rather than overriding the new move.
+      if (this.action || !S.act.done) {
+        if (!refresh) S.fade = Math.max(0, S.fade - dt / .15);
+      }
+    }
+    if (S.t >= HEADBUTT.endAt || S.fade <= 0) {
+      if (refresh && S.saved && S.saved.anim === A) this.restoreHeadbuttBase();
+      this.headbutt = null; this.headbuttW = 0;
+      return;
+    }
+    const B = A.B;
+    const names = ['spine', 'chest', 'upper_chest', 'neck', 'head',
+      'upper_arm.L', 'forearm.L', 'hand.L', 'upper_arm.R', 'forearm.R', 'hand.R'];
+    if (refresh && S.saved && S.saved.anim === A) this.restoreHeadbuttBase();
+    else {
+      S.saved = { anim: A, bodyQ: r.body.quaternion.clone(), bodyPos: r.body.position.clone(),
+        bones: names.map(n => B(n)).filter(Boolean).map(b => ({ b, q: b.quaternion.clone() })) };
+    }
+    const t = this.action === S.act && S.act.done && S.t < HEADBUTT.hitAt ? HEADBUTT.hitAt : S.t;
+    const ph = headbuttPhase(t), back = ph.back * S.fade, strike = ph.strike * S.fade;
+    const envelope = t < HEADBUTT.windAt ? hbSmooth(t / HEADBUTT.windAt) :
+      t <= HEADBUTT.recoverAt ? 1 : 1 - hbSmooth((t - HEADBUTT.recoverAt) / (HEADBUTT.endAt - HEADBUTT.recoverAt));
+    const w = envelope * S.fade;
+    this.headbuttW = w;
+    if (w <= 0) return;
+
+    r.root.updateMatrixWorld(true);
+    const Rt = new THREE.Vector3(-Math.cos(this.yaw), 0, Math.sin(this.yaw));
+
+    const F = new THREE.Vector3(Math.sin(this.yaw), 0, Math.cos(this.yaw)), U = new THREE.Vector3(0, 1, 0);
+
+    // Keep the legs braced: most of the drive comes from the spine, chest and neck.
+    const total = back + strike;
+    const mixAngle = (b, f) => total > 1e-6 ? (b * back + f * strike) / total : 0;
+    const bodyTarget = new THREE.Quaternion().setFromAxisAngle(V(1, 0, 0), mixAngle(-.12, .10));
+    // Blend toward an upright base, then apply the small body lean.
+    const baseBody = r.body.quaternion.clone();
+    r.body.quaternion.copy(baseBody).slerp(bodyTarget, w);
+    // A short upper-body lunge adds forward drive without moving the feet out of the braced stance.
+    r.root.updateMatrixWorld(true);
+    const spine = B('spine');
+    if (spine && S.saved) {
+      S.saved.spine = { b: spine, pos: spine.position.clone(), last: spine.position.clone() };
+      const k = this.def.height / 1.83;
+      const offset = F.clone().multiplyScalar(.12 * k * strike);
+      offset.y = .20 * k * (S.lift || 0) * w;
+      spine.position.copy(spine.parent.worldToLocal(spine.getWorldPosition(new THREE.Vector3()).add(offset)));
+      S.saved.spine.last = spine.position.clone();
+      this.headbuttSpine = S.saved.spine;
+    }
+    r.root.updateMatrixWorld(true);
+
+    // Pose the upper chain toward consistent world directions so hover/run clips cannot undo the strike.
+    const aim = (n, angle, weight = w) => {
+      const b = B(n); if (!b) return;
+      const dir = new THREE.Vector3().copy(U).multiplyScalar(Math.cos(angle)).addScaledVector(F, Math.sin(angle));
+      this.aimBone(b, dir, weight);
+    };
+
+    const lift = S.lift || 0;
+    aim('spine', mixAngle(-.16, .46 - .18 * lift));
+    aim('chest', mixAngle(-.27, .66 - .22 * lift));
+    aim('upper_chest', mixAngle(-.36, .80 - .24 * lift));
+    aim('neck', mixAngle(-.52, 1.08 - .26 * lift));
+
+    const surface = headbuttSurface(this);
+    const head = B('head');
+    if (head && surface) {
+      const ha = mixAngle(-.62, .30);
+      this.setHeadbuttHead(surface, F, ha, w);
+    }
+
+    // Both hands reach toward the held target, elbows bent, pulling it in.
+    for (const sd of ['L', 'R']) {
+      const sign = sd === 'R' ? 1 : -1;
+      const upper = new THREE.Vector3().copy(F).multiplyScalar(.78 - .12 * back).addScaledVector(U, -.38 + .12 * strike).addScaledVector(Rt, sign * .30).normalize();
+      const fore = new THREE.Vector3().copy(F).multiplyScalar(.82).addScaledVector(U, .40 + .12 * strike).addScaledVector(Rt, -sign * .12).normalize();
+      this.aimBone(B('upper_arm.' + sd), upper, w * .85);
+      this.aimBone(B('forearm.' + sd), fore, w * .85);
+      this.aimBone(B('hand.' + sd), fore, w * .65);
+    }
+    r.root.updateMatrixWorld(true);
+    this.recordHeadbuttBones();
+  }
+  restoreHeadbuttBase() {
+    const S = this.headbutt, A = this.anim;
+    if (!S?.saved || S.saved.anim !== A) return;
+    this.rig.body.quaternion.copy(S.saved.bodyQ);
+    this.rig.body.position.copy(S.saved.bodyPos);
+    for (const e of S.saved.bones) e.b.quaternion.copy(e.q);
+    if (S.saved.spine) { S.saved.spine.b.position.copy(S.saved.spine.pos); this.headbuttSpine = null; }
+    this.rig.root.updateMatrixWorld(true);
+    this.recordHeadbuttBones();
+  }
+  recordHeadbuttBones() {
+    if (this.anim?.boneBase) for (const e of this.anim.boneBase) e.last.copy(e.b.quaternion);
+  }
+  setHeadbuttHead(surface, forward, angle, w) {
+    const head = surface.head;
+    const f = new THREE.Vector3().copy(forward).multiplyScalar(Math.cos(angle));
+    f.y -= Math.sin(angle);
+    const u = new THREE.Vector3().copy(forward).multiplyScalar(Math.sin(angle));
+    u.y += Math.cos(angle);
+    const x = new THREE.Vector3().crossVectors(u, f).normalize();
+    const lx = new THREE.Vector3().crossVectors(surface.up, surface.fw).normalize();
+    const world = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, u, f));
+    const local = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(lx, surface.up, surface.fw));
+    const target = world.multiply(local.invert());
+    const pq = head.parent.getWorldQuaternion(new THREE.Quaternion()).invert();
+    head.quaternion.slerp(pq.multiply(target), w);
+    head.updateMatrixWorld(true);
+  }
+  // Keep the countered target upright and facing Thrug, ready to receive the forehead strike.
+  headbuttVictimPose() {
+    const attacker = this.slammedBy?.key === 'villainC' ? this.slammedBy :
+      (this.ragdoll?.headbuttVisual?.attacker || null);
+    if (!attacker) return;
+    const S = attacker.headbutt;
+    if (!S || S.target !== this) return;
+    if (!this.ragdoll?.headbuttVisual && (this.action || this.slammedBy !== attacker)) return;
+    const r = this.rig;
+    let w = hbSmooth(S.t / .10);
+    if (this.ragdoll?.headbuttVisual) w = 1;
+    this.yaw = attacker.yaw + Math.PI;
+    r.root.rotation.y = this.yaw;
+    r.body.quaternion.slerp(new THREE.Quaternion(), w);
+    r.body.position.y += (this.hipH - r.body.position.y) * w;
+    r.root.updateMatrixWorld(true);
+    const F = new THREE.Vector3(Math.sin(this.yaw), 0, Math.cos(this.yaw)), U = new THREE.Vector3(0, 1, 0);
+    const B = this.anim.B;
+    this.aimBone(B('neck'), new THREE.Vector3().copy(U).addScaledVector(F, .04), w);
+    const surface = headbuttSurface(this);
+    if (surface) this.setHeadbuttHead(surface, F, 0, w);
+    r.root.updateMatrixWorld(true);
+  }
+  headbuttContactPoints(tgt) {
+    const a = headbuttSurface(this), b = headbuttSurface(tgt);
+    if (!a || !b || !this.useSkin || !tgt.useSkin) return null;
+    this.rig.root.position.copy(this.pos);
+    tgt.rig.root.position.copy(tgt.pos);
+    this.rig.root.updateMatrixWorld(true); tgt.rig.root.updateMatrixWorld(true);
+    return { a: a.head.localToWorld(a.forehead.clone()), b: b.head.localToWorld(b.face.clone()) };
+  }
+
   // Black Feud: red lightning off his body while sprinting (more on double sprint, some during the neck carry)
   lightningFx(dt) {
     if (!this.lightning) { this.lightning = new LightningTrail(this.scene); this.lightning.setVisible(this.visibleFlag !== false); }
