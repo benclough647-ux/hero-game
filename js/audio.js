@@ -87,6 +87,15 @@ export function fireBoomSound() {
   o.connect(g); g.connect(master); o.start(t); o.stop(t + 1.6);
 }
 // punch dash: short rising air whoosh
+// Tiger air-punch impact: a short, punchy fire whoomp (much lighter than fireBoomSound), layered on the punch clip
+export function firePunchSound() {
+  if (!ctx || ctx.state !== 'running') return;
+  const t = ctx.currentTime + 0.005;
+  noise(t, 0.38, 'lowpass', 1800, 110, 0.55, 0.004);
+  noise(t + 0.01, 0.3, 'bandpass', 900, 260, 0.3, 0.01);
+  noise(t + 0.03, 0.22, 'highpass', 2600, 1200, 0.1, 0.01); // crackle
+  firePunchSound.count = (firePunchSound.count || 0) + 1;
+}
 export function whooshSound(fire) {
   if (!ctx || ctx.state !== 'running') return;
   const t = ctx.currentTime;

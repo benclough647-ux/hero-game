@@ -2,7 +2,10 @@ const THREE_clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 // HUD is hidden by default for a clean cinematic screen. Toggle with H (keyboard) or View/Back (controller).
 export class HUD {
   constructor() { this.root = document.getElementById('hud'); this.hero = document.getElementById('hero'); this.stats = document.getElementById('stats'); this.mode = document.getElementById('mode');
-    this.charge = document.getElementById('charge'); this.bar = this.charge.firstElementChild; this.hint = document.getElementById('hint'); this.toast = document.getElementById('toast'); this.lastPad = null; this.visible = false; this.toastT = 0; }
+    this.charge = document.getElementById('charge'); this.bar = this.charge.firstElementChild; this.hint = document.getElementById('hint'); this.toast = document.getElementById('toast'); this.lastPad = null; this.visible = false; this.toastT = 0;
+    this.mcEl = document.getElementById('momentumCallout');
+    if (this.mcEl) { this.mcPop = this.mcEl.querySelector('.mc-pop'); this.mcOutline = this.mcEl.querySelector('.mc-outline'); this.mcFill = this.mcEl.querySelector('.mc-fill'); this.mcBar = document.getElementById('bars').firstElementChild; }
+    this.momentumTier = 0; this.momentumT = 0; this.momentumTarget = null; this.momentumOwner = null; }
   // minimal combat health bars, only shown while a fight is on: you on the left, both villains stacked on the right
   // (the locked-on villain's bar is marked)
   bars(player, enemies, show, dt, lock = null) {
@@ -69,7 +72,7 @@ export class HUD {
     const d = vis ? 'block' : 'none'; if (el.style.display !== d) el.style.display = d;
     return vis;
   }
-  toggle() { this.visible = !this.visible; this.root.style.display = this.hint.style.display = this.visible ? 'block' : 'none'; }
+  toggle() { this.visible = !this.visible; this.root.style.display = this.hint.style.display = this.visible ? 'block' : 'none'; if (this.momentumTier) this.placeMomentum(); }
   // slow-motion screen cue (CSS overlay, so it works with post-processing off too): cool blue vignette (no backdrop-filter: too costly on Xbox),
   // strength k = 0..1 follows the time ramp
   slowmo(k) {
@@ -121,9 +124,65 @@ export class HUD {
     if (this.pmNote) this.pmNote.textContent = st.note || '';
   }
   say(msg) { this.toast.textContent = msg; this.toast.style.opacity = 1; this.toastT = 2; }
+  // Reusable momentum callout. One DOM element, driven by game time; no per-frame DOM creation.
+  showMomentum(tier, target, owner) {
+    if (!this.mcEl) return;
+    tier = Math.max(1, Math.min(3, Math.round(tier) || 1));
+    this.momentumTier = tier; this.momentumT = 0; this.momentumTarget = target; this.momentumOwner = owner;
+    const label = tier === 3 ? 'X3' : tier === 2 ? 'X2' : 'X1';
+    this.mcOutline.textContent = label; this.mcFill.textContent = label;
+    this.mcEl.classList.toggle('max', tier === 3);
+    this.mcEl.style.display = 'block'; this.mcEl.style.opacity = '1'; this.mcOpacity = 1;
+    this.placeMomentum();
+    this.mcPop.style.transform = 'scale(1.28) rotate(-4deg) skewX(-12deg)';
+  }
+  placeMomentum() {
+    if (!this.mcEl) return;
+    const r = this.mcBar.getBoundingClientRect();
+    let left = Math.max(16, Math.min(32, innerWidth * .02));
+    let bottom = Math.max(14, innerHeight * .02) + Math.max(15, Math.min(30, innerWidth * .0155)) * 1.4 + Math.max(9, Math.min(16, innerWidth * .008)) + 3;
+    if (r.height > 0) { left = r.left; bottom = r.bottom; }
+    if (this.visible && this.root.style.display !== 'none') {
+      const hr = this.root.getBoundingClientRect();
+      if (hr.height > 0) bottom = Math.max(bottom, hr.bottom);
+    }
+    this.mcEl.style.left = Math.round(left + 12) + 'px';
+    this.mcEl.style.top = Math.ceil(bottom + 27) + 'px';
+    this.mcW = innerWidth; this.mcH = innerHeight; this.mcHud = this.visible;
+  }
+  clearMomentum(resetCounts = false) {
+    if (!this.mcEl) return;
+    if (resetCounts && this.momentumTarget) { this.momentumTarget.momentumHits = 0; this.momentumTarget.momentumTier = 0; }
+    this.momentumTier = 0; this.momentumT = 0; this.momentumTarget = null; this.momentumOwner = null;
+    this.mcEl.style.display = 'none'; this.mcEl.style.opacity = '0'; this.mcOpacity = 0;
+    this.mcEl.classList.remove('max');
+  }
+  updateMomentum(h, dt) {
+    if (!this.momentumTier) return;
+    if (h !== this.momentumOwner) { this.clearMomentum(true); return; }
+    this.momentumT += Math.max(0, dt || 0);
+    const t = this.momentumT;
+    if (t >= 1.9) { this.clearMomentum(); return; }
+    // The optional detailed HUD fills its text after the toggle; follow changes in its height.
+    const extraHeight = this.visible ? this.root.offsetHeight : 0;
+    if (this.mcW !== innerWidth || this.mcH !== innerHeight || this.mcHud !== this.visible || extraHeight !== this.mcExtraHeight) {
+      this.placeMomentum(); this.mcExtraHeight = extraHeight;
+    }
+    if (t <= .26) {
+      let scale = 1, rot = 0;
+      if (t < .24) {
+        const k = t / .24;
+        if (k < .55) { const q = k / .55; scale = 1.28 - .34 * q; rot = -4 + 5 * q; }
+        else { const q = (k - .55) / .45; scale = .94 + .06 * q; rot = 1 - q; }
+      }
+      this.mcPop.style.transform = 'scale(' + scale.toFixed(3) + ') rotate(' + rot.toFixed(2) + 'deg) skewX(-12deg)';
+    }
+    const op = t <= 1.5 ? 1 : Math.max(0, 1 - (t - 1.5) / .4);
+    if (op !== this.mcOpacity) { this.mcOpacity = op; this.mcEl.style.opacity = op.toFixed(3); }
+  }
   update(h, pad, dt, extra = '') {
     if ((this.toastT -= dt) < 0 && this.toast.style.opacity !== '0') this.toast.style.opacity = 0;
-    if (!this.visible) return;
+    if (!this.visible) { this.updateMomentum(h, dt); return; }
     this.hero.textContent = h.def.name; this.hero.style.color = h.def.style === 'fire' ? '#ff7a30' : '#ffe6a0';
     this.stats.textContent = `${Math.round(h.speed * 2.237)} mph   ·   ALT ${Math.round(h.pos.y)} m`;
     this.mode.textContent = h.modeLabel + extra;
@@ -132,5 +191,6 @@ export class HUD {
       this.hint.innerHTML = pad
         ? 'L-stick move · R-stick camera · <b>A</b> jump/fly (Tiger: hold &amp; release = mega leap · Centurion: hold = take off) · <b>RT</b> (hold) roar blast / eye beams · <b>LT</b> tackle · <b>X</b> dash punch · <b>RB</b> boost/sprint · <b>LS</b> (click) sonic boom → super speed while flying · <b>RS</b> (click) lock on · locked on: tap <b>LB</b> / <b>RB</b> dodge left / right (slow-mo only if you evade an attack; hold still descends / boosts), flick <b>RS</b> ←/→ = switch villain · <b>A A</b> (double-tap while tumbling) recover · <b>LT</b> hit → choke grab · <b>LB</b> descend · <b>B</b> stop flying · <b>D-pad ←/→</b> switch hero · <b>Y</b> slow motion (while grabbed: counter) · <b>View</b> HUD'
         : 'WASD move · Mouse camera · <b>Space</b> jump/fly · <b>Left click/F</b> (hold) roar blast / eye beams · <b>Right click/R</b> tackle · <b>X/V</b> dash punch · <b>Shift</b> boost · <b>B</b> sonic boom (while flying) · <b>T/middle click</b> lock on · locked on: <b>Shift+A / Shift+D</b> dodge (slow-mo only if you evade an attack), <b>[ / ]</b> switch villain · <b>Space Space</b> (tumbling) recover · <b>C</b> descend · <b>E</b> stop flying · <b>Tab/Q</b> switch hero · <b>Z</b> slow motion (while grabbed: counter) · <b>H</b> HUD · <b>G</b> graphics'; }
+    this.updateMomentum(h, dt);
   }
 }

@@ -1,17 +1,42 @@
 import * as THREE from 'three';
-import { PLAYER_GRAB, Hero } from './heroes.js';
+import { PLAYER_GRAB, FALL_PHYSICS, Hero } from './heroes.js';
 import { BoltBeam } from './blackfeud.js';
-import { tigerTackleRoar, whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx, sonicBoomSound } from './audio.js';
+import { tigerTackleRoar, whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx, sonicBoomSound, firePunchSound } from './audio.js';
 // Combat: the player (Tiger or Centurion) vs two computer-controlled villains at once (coordinated: one grab at a time,
 // staggered attacks), beams (Tiger roar blast / Centurion eye beam) for the player and for those two as an AI ally,
 // tackle-grab that can smash the target into buildings, super punch with ragdoll, momentum-based damage,
 // procedural ragdoll with building/ground collisions, KO + respawn, and the AI opponent.
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 const GRAV = 32, CHEST = 1.15;
-const t1 = V(), t2 = V(), t3 = V(), t4 = V(), t5 = V(), t6 = V(), t7 = V();
+const stompDir = V(), t1 = V(), t2 = V(), t3 = V(), t4 = V(), t5 = V(), t6 = V(), t7 = V();
 const clamp = THREE.MathUtils.clamp;
 // lock-on: range to acquire, distance / KO time that breaks it
 export const LOCK = { range: 520, lose: 800, loseT: 1.0, koT: 1.5 };
+// Directional momentum stacking & atmospheric re-entry physics (Ben t363u):
+// Same-direction hits stack velocity up to maxSpeed, multiply damage up to maxMul,
+// and ignite a fiery atmospheric re-entry bow-shock near/at maxSpeed (also reached on high-altitude free-falls).
+export const MOMENTUM = {
+  maxSpeed: FALL_PHYSICS.maxSpeed, // 240 m/s
+  reentryMin: 185,                 // ~77% of maxSpeed: re-entry bow-shock begins to ignite
+  reentryFull: 230,                // 100% white-hot atmospheric re-entry intensity
+  alignDot: 0.25,                  // min dot(curVelDir, hitDir) to stack directional momentum
+  minCurSpeed: 8,                  // min existing speed (m/s) to count as moving for stacking
+  maxMul: 3.0,                     // max damage multiplier at maxSpeed (1.0x -> 3.0x)
+  stompRamp: 3.0,                 // seconds for a grab stomp to reach full re-entry fire
+  maxTier: 3,                      // player HUD callout: X1, X2, X3
+  mulStart: 50,                    // speed (m/s) above which momentumMul starts scaling above 1.0x
+  fallBoostStart: FALL_PHYSICS.boostStart,
+  fallGravMax: FALL_PHYSICS.gravMax,
+};
+export function momentumMulForSpeed(speed) {
+  if (!Number.isFinite(speed) || speed <= MOMENTUM.mulStart) return 1;
+  const t = clamp((speed - MOMENTUM.mulStart) / (MOMENTUM.maxSpeed - MOMENTUM.mulStart), 0, 1);
+  return +(1 + (MOMENTUM.maxMul - 1) * t).toFixed(3);
+}
+export function reentryForSpeed(speed) {
+  if (!Number.isFinite(speed) || speed <= MOMENTUM.reentryMin) return 0;
+  return clamp((speed - MOMENTUM.reentryMin) / (MOMENTUM.reentryFull - MOMENTUM.reentryMin), 0, 1);
+}
 // lock switching: flick the right stick LEFT / RIGHT (raw axis) while locked on (keyboard [ / ]). The stick must return
 // inside `dead` before the next flick counts, plus a cooldown; the camera eases over to the new target over `ease` s (no jerk).
 // Up / down on the stick is camera pitch, as it was before the dodge (not a second target-switch).
@@ -85,8 +110,9 @@ export function chooseAllyHeroAttack(r = Math.random()) {
 // Villain C tornado punch: RT as the player; a rare 1.2 s telegraphed special as an enemy.
 // Gale pulls the target in (~0.9 s), then the strongest punch in the game (above the face-slam cap of 110).
 export const TORNADO = {
-  telegraph: 1.2, gale: 0.9, dmg: 125, cap: 125, kb: 240, kbUp: 22, shake: 1.2, cd: 8,
-  galeR: 16, pull: 26, hold: 2.3, chance: 0.08, playerWind: 0.18,
+  telegraph: 1.2, gale: 0.9, dmg: 125, cap: 125, kb: 280, kbUp: 4.5, shake: 1.35, cd: 8,
+  galeR: 18, pull: 34, hold: 1.45, chance: 0.08, playerWind: 0.18,
+  uppercutDur: 1.05, uppercutHit: 0.30, hitR: 4.2, hitstop: 0.06,
 };
 export function maxAttackDamage() { return TORNADO.dmg; }
 // Enemy Villain C: 50% chance to recover mid-knockback (seeded via recoverRng for tests).
@@ -134,7 +160,7 @@ export const COUNTER = { invuln: 0.9,
 // locked on = range up to max and perfect homing, unlocked = softer steering), lead a moving target, end in a heavy punch.
 // Range is capped (no teleport): a target beyond max gets a max-length lunge toward it. Lunges over superMin m use the
 // stretched Superman pose and the heavy impact.
-export const DASH = { speed: 230, max: 90, free: 14, stop: 1.8, maxT: 0.6, assist: 75, cone: 0.55, lead: 0.5, softTurn: 11, superMin: 7,
+export const DASH = { speed: 345, max: 135, free: 21, stop: 1.8, maxT: 0.7, assist: 112, cone: 0.55, lead: 0.5, softTurn: 11, superMin: 7, dmgSpeed: 230,
   impact: { kb: 120, kbSpeed: 0.55, spin: 14, dmgBonus: 10 } }; // (no upward lift: the lunge sends them along the punch)
 // rival-only leg grab: when the player is close (or flies past / right after the rival dodges) it seizes a leg, giant-swings
 // them and flings them into a ragdoll tumble. The player has `window` s to counter (Y): curl up and punch the grabber off.
@@ -263,7 +289,8 @@ export class Combat {
     this.cGold0 = new THREE.Color(7, 6, 3.5); this.cGold1 = new THREE.Color(2.5, 1.6, 0.4);
     this.lockOn = false; this.lockLostT = 0; this.lockPop = 0; this.reticle = makeReticle(); scene.add(this.reticle);
     // faint yellow attack telegraph (glow on the villain; HUD draws a soft screen-edge tint). Xbox-safe: no post-processing.
-    this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.ALLY_ATK = ALLY_ATK; this.ALLY_AI = ALLY_AI; this.VILLAIN_AI = VILLAIN_AI; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.C_GRAB_COUNTER = C_GRAB_COUNTER; this.C_ENEMY_DMG = C_ENEMY_DMG; this.C_ENEMY_KB = C_ENEMY_KB; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND;
+    this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.ALLY_ATK = ALLY_ATK; this.ALLY_AI = ALLY_AI; this.VILLAIN_AI = VILLAIN_AI; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.C_GRAB_COUNTER = C_GRAB_COUNTER; this.C_ENEMY_DMG = C_ENEMY_DMG; this.C_ENEMY_KB = C_ENEMY_KB; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND; this.MOMENTUM = MOMENTUM;
+    Hero.onHardFall = (h, impact, preMul, preReentry) => this.handleHardFall(h, impact, preMul, preReentry);
   }
   chooseAttack(r) { return chooseVillainAttack(r); }
   chooseAllyAttack(r) { return chooseAllyHeroAttack(r); }
@@ -568,41 +595,102 @@ export class Combat {
     if (attacker?.def?.swat && !target.def?.swat) { this.stats.hits.push({ t: this.t, kind: 'swatPunch', amount: 0, target: target.key, attacker: attacker.key, by: kind }); return 0; } // SWAT: no damage to anyone
     const enemyC = this.isEnemyThrug(attacker);
     if (enemyC) amount *= C_ENEMY_DMG.mul;
-    amount = Math.round(clamp(amount, 1, (extra.cap ?? 60) * (enemyC ? C_ENEMY_DMG.mul : 1)));
+    const mm = Number.isFinite(extra.momentumMul) && extra.momentumMul > 1 ? extra.momentumMul : 1;
+    if (!Number.isFinite(amount)) amount = 1;
+    amount = Math.round(clamp(amount, 1, (extra.cap ?? 60) * mm * (enemyC ? C_ENEMY_DMG.mul : 1)));
     target.hp = Math.max(0, target.hp - amount); target.lastHitT = this.t; this.lastCombat = this.t;
     this.stats.hits.push({ t: this.t, kind, amount, target: target.key, attacker: attacker?.key, ...extra });
     if (attacker && attacker === this.ally && attacker !== this.player && this.enemies.includes(target)) this.brainOf(attacker).landed = target; // the ally switches foe after a hit (see allyInput)
     if (target.hp <= 0) { if (target.def?.swat) this.swatBlood(target, attacker); this.knockOut(target, extra); }
+    if (!extra.finisher && kind !== 'wall' && kind !== 'ground' && !target.grabbedBy && !target.legGrabbedBy && !target.slammedBy) {
+      const d = t4.copy(target.vel);
+      if (d.lengthSq() < 1 && attacker) d.copy(target.pos).sub(attacker.pos);
+      if (d.lengthSq() < 1e-4) d.set(-Math.sin(target.yaw), 0, -Math.cos(target.yaw));
+      const inten = clamp(0.45 + (extra.speed || amount * 2.2) / 85, 0.45, 1.0);
+      target.triggerHitReact?.(d, inten, !!target.ragdoll);
+    }
     return amount;
   }
+  // Preview the momentum damage multiplier if `target` is hit along `dir` with knockback `speed`
+  // Returns > 1 only when the target is already moving roughly along the hit direction (same-direction stacking).
+  hitMomentumMul(target, dir, speed, up = 0) {
+    if (!target || !dir) return 1;
+    const curSpd = target.vel.length();
+    if (curSpd <= MOMENTUM.minCurSpeed) return 1;
+    const hd = t7.copy(dir).setY(dir.y + up);
+    if (hd.lengthSq() < 1e-8) return 1;
+    hd.normalize();
+    const align = target.vel.dot(hd) / curSpd;
+    if (align <= MOMENTUM.alignDot) return 1;
+    const imp = speed / (target.def.mass || 1);
+    const cap = Math.max(MOMENTUM.maxSpeed, imp);
+    const projected = Math.min(cap, curSpd * align + imp);
+    return momentumMulForSpeed(projected);
+  }
   // knockback goes exactly along `dir` (plus an optional explicit `up`, 0 by default): no forced lift, so a hit aimed down
-  // drives the target down (into the ground / dunes: ragdollStep bounces it with an impact) and a level hit skims
-  knockback(target, dir, speed, up = 0, ragdoll = false, spin = 6) {
+  // drives the target down (into the ground / dunes: ragdollStep bounces it with an impact) and a level hit skims.
+  // Directional momentum stacking: if the target is already moving along `dir` (dot > 0.25), add the new impulse onto their aligned speed.
+  knockback(target, dir, speed, up = 0, ragdoll = false, spin = 6, attacker = null) {
     if (target.grabbedBy) this.releaseGrab(target.grabbedBy);
     if (target.legGrabbing) this.releaseLeg(target);
     this.clearWarn(target); target.action = null;
-    const v = t1.copy(dir).setY(dir.y + up).normalize().multiplyScalar(speed / target.def.mass);
-    target.vel.copy(v);
+    const hd = t1.copy(dir).setY(dir.y + up);
+    if (hd.lengthSq() < 1e-8) hd.set(0, 0, 1); else hd.normalize();
+    const imp = speed / (target.def.mass || 1);
+    const curSpd = target.vel.length();
+    const align = curSpd > MOMENTUM.minCurSpeed ? target.vel.dot(hd) / curSpd : 0;
+    let stacked = false;
+    if (curSpd > MOMENTUM.minCurSpeed && align > MOMENTUM.alignDot) {
+      stacked = true;
+      const aligned = curSpd * align;
+      const cap = Math.max(MOMENTUM.maxSpeed, imp);
+      const newSpd = Math.min(cap, aligned + imp);
+      t2.copy(target.vel).addScaledVector(hd, -aligned).multiplyScalar(0.25);
+      target.vel.copy(hd).multiplyScalar(newSpd).add(t2);
+      if (target.vel.length() > cap) target.vel.setLength(cap);
+      target.momentumHits = Math.min(MOMENTUM.maxTier, (target.momentumHits || 0) + 1);
+    } else {
+      target.vel.copy(hd).multiplyScalar(imp);
+      target.momentumHits = 0;
+    }
+    const finalSpd = target.vel.length();
+    target.momentumMul = momentumMulForSpeed(finalSpd);
+    if (stacked && attacker && attacker === this.player && target !== this.player && target !== this.ally) {
+      target.momentumTier = Math.max(1, Math.min(MOMENTUM.maxTier, target.momentumHits));
+      this.hud?.showMomentum?.(target.momentumTier, target, attacker);
+    } else if (!stacked) target.momentumTier = 0;
+    target.reentry = Math.max(target.reentry || 0, reentryForSpeed(finalSpd));
     if (ragdoll || target.ko) this.startRagdoll(target, spin);
-    else { target.knockT = 0.45; if (target.state === 'ground') { if (v.y > 0.5) { target.state = 'air'; target.pos.y += 0.1; } else target.vel.y = 0; } }
+    else {
+      target.knockT = 0.45;
+      if (target.state === 'ground') { if (target.vel.y > 0.5) { target.state = 'air'; target.pos.y += 0.1; } else target.vel.y = 0; }
+      target.triggerHitReact?.(target.vel, clamp(0.52 + finalSpd / 85, 0.52, 0.95), false);
+    }
+    return { speed: finalSpd, stacked, momentumMul: target.momentumMul, reentry: target.reentry };
   }
   startRagdoll(h, spin = 6) { h.ragBlend = null;
     if (h.legGrabbing && h.action?.type === 'leggrab') this.releaseLeg(h);
     this.clearWarn(h); h.action = null; h.knockT = 0; h.charge = 0; h.endSprint?.(); h.landT = 0;
     if (h.grabbing) this.releaseGrab(h);
-    const q = h.ragdoll ? h.ragdoll.q : new THREE.Quaternion().setFromEuler(h.rig.body.rotation);
+    const hs = Math.hypot(h.vel.x, h.vel.z);
+    // Face the impact origin (-vel) on initial launch so the crunched C-curve & trailing limbs open cleanly toward the attacker
+    if (!h.ragdoll && hs > 3) h.yaw = Math.atan2(-h.vel.x, -h.vel.z);
+    const q = h.ragdoll ? h.ragdoll.q : new THREE.Quaternion().setFromAxisAngle(V(1, 0, 0), -0.34);
     // spin mostly about the axis perpendicular to travel (tumble head over heels)
     const lv = t2.copy(h.vel).applyAxisAngle(V(0, 1, 0), -h.yaw); // velocity in root space
     const axis = V(lv.z, 0, -lv.x); if (axis.lengthSq() < 1e-4) axis.set(1, 0, 0); axis.normalize();
-    axis.x += (Math.random() - 0.5) * 0.6; axis.y += (Math.random() - 0.5) * 0.8; axis.normalize();
-    // tumble rate follows the hit: harder hits spin you end over end faster
-    const sp = Math.min(16, Math.max(spin, h.vel.length() * 0.12));
+    axis.x += (Math.random() - 0.5) * 0.5; axis.y += (Math.random() - 0.5) * 0.6; axis.normalize();
+    // Restrained initial pitch/roll drift during the rocket-backwards C-curve phase; full tumble spin engages after ~0.48s or on bounce
+    const fullSp = Math.min(16, Math.max(spin, h.vel.length() * 0.12)) + Math.random() * 2.5;
+    const initSp = Math.min(2.2, fullSp * 0.18);
     h._recoverRoll = null; h._recoverT = 0; h._recoverTried = false;
-    h.ragdoll = { q, av: axis.multiplyScalar(sp + Math.random() * 3), t: 0, rest: 0, getUp: 0, flail: 1, bounces: 0, floor: 0 };
+    h.ragdoll = { q, av: axis.clone().multiplyScalar(initSp), fullAv: axis.multiplyScalar(fullSp), launchDur: 0.48, t: 0, rest: 0, getUp: 0, flail: 1, bounces: 0, floor: 0 };
     h.state = 'air';
     if (h.pos.y < 0.05) h.pos.y = 0.05;
+    h.triggerHitReact?.(h.vel, clamp(0.72 + h.vel.length() / 65, 0.72, 1.0), true);
   }
   knockOut(h, extra = {}) {
+    this.clearStompReentry(h);
     const heal = !h.ko && this.shouldHealPlayerOnKill(h);
     h.ko = true; h.koT = 0;
     if (heal) this.healPlayerOnKill(h);
@@ -623,9 +711,12 @@ export class Combat {
   }
 
   // ---------- grab / building smash ----------
-  releaseGrab(att) { const v = att.grabbing; if (v) { v.grabbedBy = null; v.faceSlamPitch = undefined; } att.grabbing = null; att.slamLean = 0; att.slamSpeed = 0; if (att.action?.type === 'tackle') att.action.t = att.action.dur; }
+  releaseGrab(att) { this.clearStompReentry(att); this.clearStompReentry(att.grabbing); const v = att.grabbing; if (v) { v.grabbedBy = null; v.faceSlamPitch = undefined; } att.grabbing = null; att.slamLean = 0; att.slamSpeed = 0; if (att.action?.type === 'tackle') att.action.t = att.action.dur; }
   smash(att, victim, normal, hitPoint, speed) {
-    const dmg = this.damage(victim, 6 + 0.36 * speed, att, 'building', { speed });
+    const mm = Math.max(victim.momentumMul || 1, momentumMulForSpeed(speed));
+    const re = Math.max(victim.reentry || 0, reentryForSpeed(speed));
+    const dmg = this.damage(victim, (6 + 0.36 * speed) * mm, att, 'building', { speed, momentumMul: mm, reentry: re });
+    if (re > 0.1) this.fx.reentryImpact?.(hitPoint, normal, re);
     const cpw = this.fx.crash(hitPoint.clone().setY(Math.max(0.5, hitPoint.y - 0.6)), normal, mom(speed, victim), 'wall');
     const pw = clamp(speed / 100, 0.4, 3);
     this.fx.impact(hitPoint, normal, pw, false);
@@ -721,7 +812,66 @@ export class Combat {
     }
     setWorldSfx(false);
     for (const h of all) if (h !== player) this.aiKeepHeight(h, h === this.ally ? dt : wdt);
+    // Also clear interrupted stomps whose characters are no longer in the active list.
+    if (this.fx.reentryPool) for (let i = 0; i < this.fx.reentryPool.length; i++) {
+      const r = this.fx.reentryPool[i], h = r.owner;
+      if (!r.active || !h) continue;
+      if (h.disposed || h.parked || !all.includes(h)) {
+        if (h.stompFX) this.clearStompReentry(h);
+        h.reentry = 0; r.group.visible = false; r.owner = null; r.active = false;
+      } else if (h.stompFX && !this.stompReentryActive(h.stompFX)) this.clearStompReentry(h);
+    }
+    for (const h of all) this.updateMomentumFX(h === player ? dt : wdt, h);
     this.warningState(this.cam?.cam);
+  }
+  reentryCenter(h, out) {
+    const body = h.rig?.body;
+    if (!body) return this.chest(h, out);
+    // The rig pivots at the hips; follow the actual tumbling or horizontal body.
+    h.rig.root.position.copy(h.pos);
+    h.rig.root.rotation.y = h.yaw;
+    h.rig.root.updateMatrixWorld(true);
+    return body.getWorldPosition(out);
+  }
+  updateMomentumFX(dt, h) {
+    if (!h) return;
+    if (h.stompFX) {
+      const S = h.stompFX;
+      if (!this.stompReentryActive(S)) { this.clearStompReentry(h); return; }
+      const heat = S.heat || 0;
+      h.reentry = heat;
+      stompDir.set(S.F.x * SLAM.angle, -1, S.F.z * SLAM.angle).normalize().multiplyScalar(Math.max(1, S.v));
+      this.fx.setReentry?.(h, this.reentryCenter(h, t5), stompDir, heat, dt);
+      return;
+    }
+    const eligible = !h.disposed && !h.parked && !h.grabbedBy && !h.legGrabbedBy && !h.slammedBy && !h.tossHeld
+      && ((!!h.ragdoll && !(h.ragdoll.getUp > 0)) || h.state === 'air');
+    if (!eligible) {
+      if (h.reentry || (h.momentumMul && h.momentumMul !== 1) || h.momentumHits) {
+        h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0;
+        this.fx.clearReentry?.(h);
+      }
+      return;
+    }
+    const spd = h.vel.length();
+    h.momentumMul = momentumMulForSpeed(spd);
+    const tgt = reentryForSpeed(spd);
+    const cur = h.reentry || 0;
+    const rate = tgt > cur ? 16 : 10;
+    let next = cur + (tgt - cur) * Math.min(1, dt * rate);
+    if (next < 0.01 && tgt === 0) next = 0;
+    h.reentry = next;
+    this.fx.setReentry?.(h, this.reentryCenter(h, t5), h.vel, next, dt);
+  }
+  handleHardFall(h, impact, preMul = 1, preReentry = 0) {
+    if (!h || h.ko || h.disposed) return;
+    const mm = Math.max(preMul || 1, momentumMulForSpeed(impact));
+    const re = Math.max(preReentry || 0, reentryForSpeed(impact));
+    this.damage(h, 0.15 * impact * mm, null, 'ground', { speed: impact, momentumMul: mm, reentry: re });
+    if (re > 0.05) {
+      this.fx.reentryImpact?.(h.pos.clone(), V(0, 1, 0), re);
+      this.shakeNear(h.pos, 0.75 + 0.65 * re);
+    }
   }
   // ---------- AI minimum combat height / Black Feud chase (Ben t299u) ----------
   // a computer-controlled ally or enemy that flies (not the player, not Black Feud / SWAT / ground-only fighters)
@@ -944,9 +1094,11 @@ export class Combat {
     }
     const rel = t1.copy(a.vel).sub(b.vel).length();
     act.warn = false; act.done = true;
-    this.damage(b, 8 + 0.1 * rel, a, 'tackle', { speed: rel, body: true, rescue: !!act.rescue });
     const dir = a.aim.clone(); if (Math.abs(dir.y) < 0.12) { dir.y = 0; dir.normalize(); }
-    this.knockback(b, dir, 90 + 0.45 * rel, 0.08, true, 11);
+    const kbSpd = 90 + 0.45 * rel;
+    const mm = this.hitMomentumMul(b, dir, kbSpd, 0.08);
+    this.damage(b, (8 + 0.1 * rel) * mm, a, 'tackle', { speed: rel, body: true, rescue: !!act.rescue, momentumMul: mm });
+    this.knockback(b, dir, kbSpd, 0.08, true, 11, a);
     const hp = this.chest(b, V());
     this.fx.shockwaveOriented?.(hp, dir, a.def.style === 'fire' ? 0xff8a30 : 0xe8e2d0, 16, 0.5, 0.7);
     this.burst(hp, a, 40, 12); this.shakeNear(hp, 0.4 + rel / 400);
@@ -1078,7 +1230,7 @@ export class Combat {
       return;
     }
     if (act.mode === 'backhand') { this.backhandStep(gdt, a, b, act); return; }
-    if (act.mode === 'slam') { this.faceSlamStep(gdt, a, b, act); return; }
+    if (act.mode === 'slam') { this.faceSlamStep(gdt, a, b, act, dt); return; }
     if (act.mode === 'punch') {
       const fire = a.def.style === 'fire';
       if (act.strikeT === undefined) {
@@ -1186,12 +1338,36 @@ export class Combat {
   startFaceSlam(a, b, act) {
     const F = V(Math.sin(a.yaw), 0, Math.cos(a.yaw)), g = this.city.heightAt(a.pos.x + F.x, a.pos.z + F.z, 0.5);
     b.faceSlamPitch0 = b.rig?.body?.rotation.x ?? 0;
+    this.clearStompReentry(a); this.clearStompReentry(b);
     act.mode = 'slam'; act.slam = { t: 0, F, carry: a.vel.length(), v: SLAM.base, top: Math.max(a.pos.y, g + SLAM.lift) + 1.2, y0: a.pos.y, h0: 0, p: a.pos.clone() };
+    const S = act.slam; S.attacker = a; S.victim = b; S.action = act; S.fxT = 0; S.heat = 0;
+    for (let i = 0; i < 2; i++) {
+      const h = i === 0 ? a : b;
+      h.stompFX = S; h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
+    }
     this.hud?.say('FACE SLAM!'); whooshSound(a.def.style === 'fire');
     this.stats.hits.push({ t: this.t, kind: 'faceSlamStart', amount: 0, target: b.key, attacker: a.key });
   }
-  faceSlamStep(dt, a, b, act) {
+  clearStompReentry(h) {
+    const S = h?.stompFX; if (!S) return;
+    for (let i = 0; i < 2; i++) {
+      const c = i === 0 ? S.attacker : S.victim;
+      if (c && c.stompFX === S) {
+        c.stompFX = null; c.reentry = 0; c.momentumMul = 1; c.momentumHits = 0;
+        this.fx.clearReentry?.(c);
+      }
+    }
+  }
+  stompReentryActive(S) {
+    const a = S.attacker, b = S.victim;
+    return !!a && !!b && a.action === S.action && S.action.mode === 'slam' && S.action.slam === S
+      && a.grabbing === b && b.grabbedBy === a && !a.ko && !b.ko && !a.ragdoll && !b.ragdoll
+      && !a.disposed && !b.disposed && !a.parked && !b.parked;
+  }
+  faceSlamStep(dt, a, b, act, clockDt = dt) {
     const S = act.slam, F = S.F; S.t += dt;
+    S.fxT = (S.fxT || 0) + Math.max(0, clockDt);
+    S.heat = S.fxT >= MOMENTUM.stompRamp - 1e-6 ? 1 : clamp(S.fxT / MOMENTUM.stompRamp, 0, 1);
     const fire = a.def.style === 'fire';
     if (S.t < SLAM.windup) { // rear up with them, then drive down
       const u = S.t / SLAM.windup; S.p.y += (S.top - S.p.y) * Math.min(1, dt * 25); a.pos.copy(S.p); a.rig.root.position.copy(a.pos); a.vel.set(0, 0, 0); // kinematic: Hero.update can't double-move it
@@ -1208,9 +1384,12 @@ export class Combat {
     // speed trail
     const P = fire ? this.fx.fire : this.fx.spark, c0 = fire ? this.cFire0 : this.cGold0, c1 = fire ? this.cFire1 : this.cGold1;
     for (let i = 0; i < 8; i++) P.emit(t4.copy(head).add(t2.set((Math.random() - .5) * 0.8, Math.random() * 2.5, (Math.random() - .5) * 0.8)), t1.set(0, 10 + Math.random() * 12, 0), 0.12 + Math.random() * 0.12, c0, c1);
-    if (head.y > fl + 0.3 && S.t < 2.5) return;
+    if (head.y > fl + 0.3) return; // continue long dives until the victim actually reaches a surface
     // impact: crater, dust plume and damage all scale with the dive momentum
     const speed = S.v + 0.5 * S.carry, pt = V(head.x, fl, head.z);
+    const heat = S.heat || 0;
+    this.clearStompReentry(a);
+    if (heat > 0.01) this.fx.reentryImpact?.(pt, V(0, 1, 0), heat);
     this.releaseGrab(a); a.action = null; a.slamLean = 0; a.slamSpeed = 0;
     b.faceSlamPitch = undefined; b.pos.set(head.x, fl + 0.05, head.z); a.stompFollow = 0.28; // follow-through: hold the stomp pose a beat after impact
     const dmg = this.damage(b, Math.min(SLAM.dmgMax, SLAM.dmg0 + SLAM.dmgK * speed), a, 'faceSlam', { speed: Math.round(speed), cap: SLAM.dmgMax, height: +S.h0.toFixed(1) });
@@ -1531,6 +1710,7 @@ export class Combat {
   recover(h) {
     const rd = h.ragdoll; if (!rd) return false;
     const q0 = rd.q.clone(); h.ragdoll = null; h.knockT = 0;
+    h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
     h.vel.multiplyScalar(0.12); h.vel.y = Math.max(h.vel.y, 7);
     const fl = this.city.heightAt(h.pos.x, h.pos.z, 0.5); if (h.pos.y < fl + 0.6) h.pos.y = fl + 0.6;
     h.state = 'fly'; h.flip = { t: 0, dur: 0.55, q0 }; h.cd.recover = 1.4;
@@ -1624,21 +1804,23 @@ export class Combat {
     if (a.def.swat) return this.swatHit(a, b, to, cb);
     const rel = t4.copy(a.vel).sub(b.vel).dot(to);
     const act = a.action; // a dash punch: count ~30% of the dash plus the momentum you already had (not the full 170 m/s ram)
-    const dbase = act?.dashed ? act.dashPre + DASH.speed * 0.3 : 0; // (lunge hits mid-dash would otherwise count the full 230 m/s)
+    const dbase = act?.dashed ? act.dashPre + (DASH.dmgSpeed ?? DASH.speed) * 0.3 : 0; // keep punch damage on the pre-boost dash speed (230)
     const sp = act?.dashed ? clamp(Math.max(rel, dbase - b.vel.dot(to)), 0, dbase + 20) : Math.max(0, rel);
     const L = act?.lunge ? DASH.impact : null, fire = a.def.style === 'fire';
     const mul = a.def.punchPower || 1;
-    const est = (9 + 0.24 * sp + (L ? L.dmgBonus : 0)) * mul;
-    if (this.wouldFinish(a, b, est)) { this.startFinisher(a, b, est, 'punch'); this.punchSfx(L ? 1 : clamp(sp / 160, 0.2, 0.9), a, b); this.endDash(a, act); if (act) { act.done = true; act.warn = false; } return est; }
-    const dmg = this.damage(b, est, a, 'punch', { speed: sp, lunge: !!L });
-    this.punchSfx(L ? 1 : clamp(sp / 160, 0.2, 0.9), a, b);
     const dir = this.punchDir(a, to);
     const cw = a === this.player && this.counterWin > 0 ? DODGE.bonus : 1; // dodge counter window: a little extra knockback
+    const kbSpd = L ? this.punchKb(a, (L.kb + L.kbSpeed * sp) * cw * mul) : this.punchKb(a, (48 + 0.5 * sp) * cw * mul);
+    const mm = this.hitMomentumMul(b, dir, kbSpd, 0);
+    const est = (9 + 0.24 * sp + (L ? L.dmgBonus : 0)) * mul * mm;
+    if (this.wouldFinish(a, b, est)) { this.startFinisher(a, b, est, 'punch'); this.punchSfx(L ? 1 : clamp(sp / 160, 0.2, 0.9), a, b); this.endDash(a, act); if (act) { act.done = true; act.warn = false; } return est; }
+    const dmg = this.damage(b, est, a, 'punch', { speed: sp, lunge: !!L, momentumMul: mm });
+    this.punchSfx(L ? 1 : clamp(sp / 160, 0.2, 0.9), a, b);
     if (cw > 1) this.stats.hits.push({ t: this.t, kind: 'dodgeCounter', amount: 0, target: b.key, attacker: a.key });
-    const pmul = a.def.punchPower || 1;
-    if (L) this.knockback(b, dir, this.punchKb(a, (L.kb + L.kbSpeed * sp) * cw * pmul), 0, true, L.spin); else this.knockback(b, dir, this.punchKb(a, (48 + 0.5 * sp) * cw * pmul), 0, true, 10);
+    this.knockback(b, dir, kbSpd, 0, true, L ? L.spin : 10, dmg > 0 ? a : null);
     if (dir.y < -0.3) { b.ragdoll.punchedDown = true; this.stats.hits.push({ t: this.t, kind: 'punchDown', amount: 0, vy: b.vel.y, target: b.key, attacker: a.key }); }
     const hp = cb.clone().addScaledVector(to, -0.4);
+    if (fire && a.tigerPunchImpact && (a.smPunchW || 0) > 0.2) { a.tigerPunchImpact(hp, to); firePunchSound(); } // Temper Tiger fireball fist bursts on impact
     if (L) { // Superman punch impact: oriented shock ring + ground ring, big flash, debris burst, shake, FOV punch
       this.fx.shockwaveOriented?.(hp, to, fire ? 0xff8a30 : 0xfff2c8, 26, 0.5, 0.9);
       if (hp.y < 4) this.fx.shockwave(hp.clone().setY(0.1), fire ? 0xff7020 : 0xe8e2d0, 22);
@@ -1844,7 +2026,7 @@ export class Combat {
     this.beam = { from: from.clone(), dir: dir.clone(), len, t: 0, dur: 0.42, owner: a };
     if (hit) {
       this.burst(hit.p, a, 50, 14); this.fx.flash(hit.p, 0xfff0c0, 50, 0.35);
-      if (hit.type === 'enemy') { this.damage(b, 11, a, 'ray'); this.knockback(b, dir, 34, 0, false); this.shakeNear(hit.p, 0.2); }
+      if (hit.type === 'enemy') { const rayDmg = this.damage(b, 11, a, 'ray'); this.knockback(b, dir, 34, 0, false, 6, rayDmg > 0 ? a : null); this.shakeNear(hit.p, 0.2); }
       else if (hit.type === 'wall') { const w = this.wallHit(hit.p.clone().addScaledVector(dir, 0.6), 0.1); this.fx.impact(hit.p, w ? w.normal : dir.clone().negate(), 0.35, true); }
     }
   }
@@ -1872,8 +2054,8 @@ export class Combat {
         const c = this.chest(h, t3); const seg = t4.copy(p.pos).sub(prev); const L = seg.length(); seg.divideScalar(L || 1);
         const tt = clamp(t2.copy(c).sub(prev).dot(seg), 0, L); const closest = t2.copy(prev).addScaledVector(seg, tt);
         if (closest.distanceTo(c) < p.r) {
-          this.damage(h, 10, p.owner, 'fire');
-          this.knockback(h, p.vel.clone().normalize(), 36, 0, false);
+          const fireDmg = this.damage(h, 10, p.owner, 'fire');
+          this.knockback(h, p.vel.clone().normalize(), 36, 0, false, 6, fireDmg > 0 ? p.owner : null);
           this.explode(closest, 1); this.shakeNear(closest, 0.25); return false;
         }
       }
@@ -1894,7 +2076,15 @@ export class Combat {
   ragdollStep(dt, h) {
     const rd = h.ragdoll; rd.t += dt;
     const r = 0.45 * h.def.height / 1.83;
-    h.vel.y -= GRAV * dt; h.vel.multiplyScalar(Math.exp(-dt * 0.15));
+    const fallSpd = Math.max(0, -h.vel.y);
+    const gEff = fallSpd > MOMENTUM.fallBoostStart
+      ? GRAV + (MOMENTUM.fallGravMax - GRAV) * clamp((fallSpd - MOMENTUM.fallBoostStart) / 40, 0, 1)
+      : GRAV;
+    h.vel.y -= gEff * dt;
+    if (h.vel.y < -MOMENTUM.maxSpeed) h.vel.y = -MOMENTUM.maxSpeed;
+    const hDrag = Math.exp(-dt * 0.10);
+    h.vel.x *= hDrag; h.vel.z *= hDrag;
+    if (h.vel.y > 0) h.vel.y *= hDrag;
     const steps = Math.max(1, Math.ceil(h.vel.length() * dt / 0.6));
     let onGround = false;
     for (let i = 0; i < steps; i++) {
@@ -1909,7 +2099,14 @@ export class Combat {
           h.vel.copy(pre).addScaledVector(n, into * 1.4); // restitution 0.4
           h.vel.multiplyScalar(0.7); rd.av.multiplyScalar(-0.7).add(t4.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).multiplyScalar(6));
           const hp = V(h.pos.x - n.x * r, h.pos.y + 0.9, h.pos.z - n.z * r);
-          if (into > 16) { this.damage(h, 0.3 * into, null, 'wall', { speed: into }); this.fx.impact(hp, n.clone(), clamp(into / 90, 0.3, 1.1), false); }
+          if (into > 16) {
+            const mm = Math.max(h.momentumMul || 1, momentumMulForSpeed(into));
+            const re = Math.max(h.reentry || 0, reentryForSpeed(into));
+            this.damage(h, 0.3 * into * mm, null, 'wall', { speed: into, momentumMul: mm, reentry: re });
+            this.fx.impact(hp, n.clone(), clamp(into / 90, 0.3, 1.6), re > 0.1);
+            h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
+            if (re > 0.1) { this.fx.reentryImpact?.(hp, n.clone(), re); this.shakeNear(hp, 0.75 + 0.55 * re); }
+          }
           if (into > 6 && this.t - (rd.lastCrashT ?? -9) > 0.3) { // dust / debris / crater all scale with the momentum into the wall
             rd.lastCrashT = this.t; const cp = this.fx.crash(hp, n.clone(), mom(into, h), 'wall'); if (cp) this.shakeNear(hp, this.fx.crashShake(cp));
           }
@@ -1927,7 +2124,14 @@ export class Combat {
           if (hs > 3) rd.av.add(t1.set(lv.z, 0, -lv.x).multiplyScalar(0.35 / 0.45)).add(t4.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).multiplyScalar(2));
           const gs = Math.hypot(imp, Math.hypot(h.vel.x, h.vel.z) * 0.3), cp = this.fx.crash(h.pos.clone(), V(0, 1, 0), mom(gs, h), 'ground'); // continuous with momentum
           if (cp) this.shakeNear(h.pos, this.fx.crashShake(cp));
-          if (imp > 30) { this.damage(h, 0.15 * imp, null, 'ground', { speed: imp }); this.fx.shockwave(h.pos, 0xd8d0c0, Math.min(40, imp * 0.3)); }
+          if (imp > 30) {
+            const mm = Math.max(h.momentumMul || 1, momentumMulForSpeed(imp));
+            const re = Math.max(h.reentry || 0, reentryForSpeed(imp));
+            this.damage(h, 0.15 * imp * mm, null, 'ground', { speed: imp, momentumMul: mm, reentry: re });
+            this.fx.shockwave(h.pos, re > 0.1 ? 0xff7a20 : 0xd8d0c0, Math.min(re > 0.1 ? 75 : 40, imp * (re > 0.1 ? 0.34 : 0.3)));
+            if (re > 0.1) { this.fx.reentryImpact?.(h.pos.clone(), V(0, 1, 0), re); this.shakeNear(h.pos, 0.8 + 0.6 * re); }
+            h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
+          }
         } else { h.vel.y = 0; }
       }
     }
@@ -1938,6 +2142,10 @@ export class Combat {
         const lv = t4.copy(h.vel).applyAxisAngle(t1.set(0, 1, 0), -h.yaw);
         rd.av.lerp(t1.set(lv.z, 0, -lv.x).normalize().multiplyScalar(Math.min(9, hs * 0.55 / 0.45)), Math.min(1, dt * 3));
       } else { const f = Math.exp(-dt * 5); h.vel.x *= f; h.vel.z *= f; rd.av.multiplyScalar(Math.exp(-dt * 6)); }
+    }
+    if (rd.fullAv && rd.getUp <= 0 && rd.rest <= 0 && (rd.bounces > 0 || rd.t >= (rd.launchDur || 0.48))) {
+      rd.av.lerp(rd.fullAv, Math.min(1, dt * (rd.bounces > 0 ? 10 : 3.5)));
+      if (rd.t > (rd.launchDur || 0.48) + 0.4 || rd.bounces > 0) rd.fullAv = null;
     }
     if (rd.av.length() > 18) rd.av.setLength(18);
     rd.flail = clamp(h.vel.length() / 12 + rd.av.length() / 10, 0, 1);
@@ -2241,7 +2449,7 @@ export class Combat {
     }
     if (B.think <= 0 && this.canAct(ai) && !player.ragdoll && !(busy && !lead)) {
       B.think = this.thinkDelay(ai); // enemy Thrug decides 2x as often; the ally twice as often as an enemy
-      if (ai.def.tornado && !ai.playable && (ai.cd.tornado || 0) <= 0 && d <= TORNADO.galeR + 10 && (this.forceTornado || Math.random() < TORNADO.chance) && (this.enemies.length < 2 || (this.canStartAttack(ai) && !busy && !this.enemies.some(e => e !== ai && !e.ko && e.action?.type === 'tornado')))) { // (several Thrugs: one telegraph / one hold on the player at a time)
+      if (ai.def.tornado && (!ai.playable || this.isAllyAI(ai)) && (ai.cd.tornado || 0) <= 0 && d <= TORNADO.galeR + 10 && (this.forceTornado || Math.random() < TORNADO.chance) && (this.isAllyAI(ai) || this.enemies.length < 2 || (this.canStartAttack(ai) && !busy && !this.enemies.some(e => e !== ai && !e.ko && e.action?.type === 'tornado')))) { // (several Thrugs: one telegraph / one hold on the player at a time)
         if (this.startTornado(ai, player)) { this.markAtk(ai); return inp; }
       }
       if (ai._tigerFoe && (ai.cd.tornado || 0) <= 0 && d <= FOE_BEAM.range && !(player.grabbedBy || player.legGrabbedBy) && (this.forceFoeBeam || Math.random() < TORNADO.chance) && (this.enemies.length < 2 || (this.canStartAttack(ai) && !busy && !this.enemies.some(e => e !== ai && !e.ko && e.action?.type === 'blast')))) { // enemy Temper Tiger: his fire beam is the special in Thrug's tornado slot (same chance, cooldown, one-at-a-time rule)
@@ -2326,6 +2534,7 @@ export class Combat {
   swatHit(a, b, to, cb) {
     this.damage(b, 0, a, 'punch');
     b.vel.x += to.x * SWAT.shove; b.vel.z += to.z * SWAT.shove;
+    b.triggerHitReact?.(to, 0.45, false);
     this.punchSfx(0.25, a, b);
     this.burst(cb.clone().addScaledVector(to, -0.4), a, 8, 5);
     return 1;
@@ -2500,76 +2709,179 @@ export class Combat {
   startTornado(h, target) {
     if (!h?.def?.tornado) return false;
     if (!this.canAct(h) || (h.cd.tornado || 0) > 0) return false;
-    const enemy = h !== this.player && !h.playable;
-    if (target && !target.ko) {
-      const to = this.chest(target, V()).sub(this.chest(h, V())); if (to.lengthSq() > 1e-6) h.aim.copy(to.normalize());
+    const enemy = this.isEnemyThrug(h);
+    if (target && !target.ko && !target.disposed) {
+      const to = this.chest(target, V()).sub(this.chest(h, V()));
+      if (to.lengthSq() > 1e-6) {
+        h.aim.copy(to.normalize());
+        if (Math.hypot(h.aim.x, h.aim.z) > 1e-3) h.yaw = Math.atan2(h.aim.x, h.aim.z);
+      }
     }
-    const tel = enemy ? (this.isEnemyThrug(h) ? TORNADO.telegraph / C_ENEMY_SPD.mul : TORNADO.telegraph) : TORNADO.playerWind; // enemy Thrug: 2x attack speed
+    const tel = enemy ? TORNADO.telegraph / C_ENEMY_SPD.mul : TORNADO.playerWind; // enemy Thrug: 2x attack speed
     h.action = {
-      type: 'tornado', kind: 'tornado', t: 0, dur: tel + TORNADO.gale + 0.4,
-      target: target && !target.ko ? target : null,
+      type: 'tornado', kind: 'tornado', t: 0, dur: tel + TORNADO.gale + TORNADO.uppercutDur + 0.15,
+      target: target && !target.ko && !target.disposed ? target : null,
       warn: !!enemy, telegraph: tel, telegraphDur: tel,
-      impactAt: this.wt + tel, pending: null, gale: 0, punched: false,
+      impactAt: this.wt + tel, pending: null, gale: 0,
+      uppercut: false, uppercutT: 0, hitstop: 0, punched: false, pulled: [],
     };
-    h.cd.tornado = this.isEnemyThrug(h) ? TORNADO.cd / C_ENEMY_SPD.mul : TORNADO.cd;
+    h.cd.tornado = enemy ? TORNADO.cd / C_ENEMY_SPD.mul : TORNADO.cd;
     this.lastCombat = this.t;
     this.coord.starts.push({ t: +this.t.toFixed(3), wt: +this.wt.toFixed(3), key: h.key, type: 'tornado' });
     if (this.coord.starts.length > 80) this.coord.starts.shift();
     return true;
   }
+  tornadoFoes(a, act, b) {
+    const T = TORNADO;
+    const primary = (!act.dodged && act.target && !act.target.ko && !act.target.disposed) ? act.target : (b && !b.ko && !b.disposed ? b : null);
+    const out = [];
+    const add = (e, extraR = 0) => {
+      if (!e || e === a || e.ko || e.disposed || out.includes(e)) return;
+      const d = this.chest(e, t2).distanceTo(this.chest(a, t3));
+      if (d <= T.galeR + extraR || act.pulled.includes(e)) out.push(e);
+    };
+    if (primary) add(primary, 6);
+    if (a === this.player || a.playable || a === this.ally) {
+      for (const e of this.enemies) add(e, 0);
+    }
+    return { primary, foes: out };
+  }
   tornadoStep(dt, a, b) {
     const act = a.action, T = TORNADO;
-    const tgt = (!act.dodged && act.target && !act.target.ko && !act.target.disposed) ? act.target : (b && !b.ko ? b : null);
+    const { primary: tgt, foes } = this.tornadoFoes(a, act, b);
+    const faceTarget = (e, rate) => {
+      if (!e) return;
+      const to = this.chest(e, t1).sub(this.chest(a, t2));
+      if (to.lengthSq() > 1e-6) {
+        a.aim.copy(to.normalize());
+        if (Math.hypot(a.aim.x, a.aim.z) > 1e-3) {
+          const wantYaw = Math.atan2(a.aim.x, a.aim.z);
+          let dy = wantYaw - a.yaw;
+          while (dy > Math.PI) dy -= Math.PI * 2;
+          while (dy < -Math.PI) dy += Math.PI * 2;
+          a.yaw += dy * Math.min(1, dt * rate);
+        }
+      }
+    };
     if (act.telegraph > 0) {
       act.telegraph = Math.max(0, (act.impactAt ?? this.wt) - this.wt);
-      if (tgt) {
-        const to = this.chest(tgt, t1).sub(this.chest(a, t2)); if (to.lengthSq() > 1e-6) a.aim.copy(to.normalize());
-      }
+      faceTarget(tgt, 14);
       a.vel.multiplyScalar(Math.exp(-dt * 5));
       if (act.telegraph > 0) return;
       act.warn = false; act.gale = 0; this.clearWarn(a); act.warn = false;
     }
-    const gdt = this.isEnemyThrug(a) ? dt * C_ENEMY_SPD.mul : dt; // enemy Thrug: tornado plays 2x as fast (gale + pull, same distance)
-    act.gale = (act.gale || 0) + gdt;
+    const gdt = this.isEnemyThrug(a) ? dt * C_ENEMY_SPD.mul : dt; // enemy Thrug: tornado plays 2x as fast (gale + uppercut)
+    a.vel.multiplyScalar(Math.exp(-dt * 9));
     const chest = this.chest(a, t1);
-    this.fx.vortex?.(chest, T.galeR, 1 + act.gale, dt);
-    if (tgt && !(tgt.dodgeUntil > this.t && tgt.invulnT > 0)) {
-      const to = chest.clone().sub(this.chest(tgt, t2));
-      const d = to.length() || 1; to.divideScalar(d);
-      if (d > T.hold) {
-        const step = Math.min(d - T.hold, T.pull * gdt);
-        tgt.pos.addScaledVector(to, step);
-        tgt.vel.lerp(to.clone().multiplyScalar(14), Math.min(1, gdt * 6));
-        if (tgt.state === 'ground' && tgt.pos.y > 0.4) tgt.state = 'air';
+    const fwd = V(a.aim.x, 0, a.aim.z);
+    if (fwd.lengthSq() < 1e-4) fwd.set(Math.sin(a.yaw), 0, Math.cos(a.yaw));
+    else fwd.normalize();
+    const side = V(-fwd.z, 0, fwd.x);
+    const strikeBase = a.pos.clone().addScaledVector(fwd, T.hold);
+    const pullIntoZone = (list, speed, holdTight) => {
+      const n = list.length;
+      for (let i = 0; i < n; i++) {
+        const e = list[i];
+        if (e.dodgeUntil > this.t && e.invulnT > 0) {
+          if (e === tgt && !act.dodged) {
+            act.dodged = true;
+            this.stats.hits.push({ t: this.t, kind: 'dodged', amount: 0, target: e.key, attacker: a.key });
+          }
+          continue;
+        }
+        if (e === tgt && act.dodged) continue;
+        const spread = n > 1 ? (i - (n - 1) * 0.5) * 0.55 : 0;
+        const dest = strikeBase.clone().addScaledVector(side, spread);
+        if (a.state === 'ground') dest.y = Math.max(dest.y, this.city.groundAt(dest.x, dest.z));
+        const to = dest.sub(e.pos);
+        const d = to.length();
+        if (d > 0.08) {
+          to.divideScalar(d);
+          const step = Math.min(d, speed * gdt);
+          e.pos.addScaledVector(to, step);
+          e.vel.lerp(to.clone().multiplyScalar(holdTight ? 4 : 14), Math.min(1, gdt * 8));
+        } else if (holdTight) {
+          e.vel.multiplyScalar(Math.exp(-gdt * 14));
+        }
+        if (e.state === 'ground' && e.pos.y - this.city.groundAt(e.pos.x, e.pos.z) > 0.35) e.state = 'air';
+        if (!act.pulled.includes(e)) act.pulled.push(e);
       }
-    } else if (tgt && tgt.dodgeUntil > this.t && !act.dodged) {
-      act.dodged = true; this.stats.hits.push({ t: this.t, kind: 'dodged', amount: 0, target: tgt.key, attacker: a.key });
+    };
+
+    if (!act.uppercut) {
+      act.gale = (act.gale || 0) + gdt;
+      faceTarget(tgt || foes[0], 14);
+      this.fx.vortex?.(chest, T.galeR, 1 + act.gale, dt);
+      pullIntoZone(foes, T.pull, false);
+      if (act.gale >= T.gale) {
+        act.uppercut = true;
+        act.uppercutT = 0;
+      }
+      if (act.t >= act.dur) a.action = null;
+      return;
     }
-    if (act.gale >= T.gale && !act.punched) {
-      act.punched = true;
-      this.tornadoImpact(a, act.dodged ? null : tgt);
+
+    // Uppercut finisher phase (retargeted CC0 melee-uppercut clip)
+    if (act.hitstop > 0) {
+      act.hitstop = Math.max(0, act.hitstop - dt);
+      return;
     }
-    if (act.t >= act.dur) a.action = null;
+    act.uppercutT = (act.uppercutT || 0) + gdt;
+    if (!act.punched) {
+      faceTarget(tgt || act.pulled.find(e => e && !e.ko && !e.disposed), 18);
+      const fade = Math.max(0.2, 1 - act.uppercutT / T.uppercutHit);
+      this.fx.vortex?.(chest, T.galeR * 0.55, fade * 1.4, dt);
+      const held = foes.filter(e => act.pulled.includes(e) || e.pos.distanceTo(strikeBase) <= T.hitR);
+      pullIntoZone(held, T.pull * 0.85, true);
+      if (act.uppercutT >= T.uppercutHit) {
+        act.punched = true;
+        const victims = foes.filter(e => {
+          if (e === tgt && act.dodged) return false;
+          if (e.dodgeUntil > this.t && e.invulnT > 0) return false;
+          const dist = e.pos.distanceTo(strikeBase);
+          return dist <= T.hitR || (act.pulled.includes(e) && dist <= T.hitR + 1.5);
+        });
+        const hitCount = this.tornadoImpact(a, victims);
+        if (hitCount > 0) act.hitstop = T.hitstop;
+      }
+    }
+    if (act.uppercutT >= T.uppercutDur || act.t >= act.dur) a.action = null;
   }
-  tornadoImpact(a, b) {
+  tornadoImpact(a, targets) {
     const T = TORNADO;
-    const hp = this.chest(a, t1).addScaledVector(a.aim, 0.9).clone();
+    const list = Array.isArray(targets) ? targets.filter(e => e && !e.ko && !e.disposed) : (targets && !targets.ko && !targets.disposed ? [targets] : []);
+    const fwd = V(a.aim.x, 0, a.aim.z);
+    if (fwd.lengthSq() < 1e-4) fwd.set(Math.sin(a.yaw), 0, Math.cos(a.yaw));
+    else fwd.normalize();
+    const upDir = V(fwd.x * 0.25, 0.97, fwd.z * 0.25).normalize();
+    const hp = this.chest(a, t1).addScaledVector(fwd, 1.0).clone(); hp.y += 0.35;
     const ts = (a.isPlayer && a.def.tornado) ? (a.def.tornadoBoomScale || 2.2) : 1;
     const r1 = 48 * ts, r2 = 36 * ts;
-    this.fx.shockwaveOriented?.(hp, a.aim.clone(), 0xe8f0ff, r1, 0.7, 0.95);
+    this.fx.shockwaveOriented?.(hp, upDir, 0xe8f0ff, r1, 0.7, 0.95);
     this.fx.shockwave(hp.clone().setY(Math.max(0.15, hp.y - 1.0)), 0xd0d8ea, r2);
     this.lastTornadoShock = { r1, r2, scale: ts, attacker: a.key };
-    this.fx.flash?.(hp, 0xf4f7ff, 200, 0.45);
-    this.burst(hp, a, 180, 32);
-    a.impactBoom?.(a.aim);
+    this.fx.flash?.(hp, 0xf4f7ff, 220, 0.45);
+    this.burst(hp, a, 210, 36);
+    a.impactBoom?.(upDir);
     this.shakeNear(hp, T.shake);
-    if (a.isPlayer) a.fovKick = (a.fovKick || 0) + 10;
-    if (!b || b.ko) { this.stats.hits.push({ t: this.t, kind: 'tornado', amount: 0, target: b?.key, attacker: a.key, whiff: true }); return; }
-    const dmg = this.damage(b, T.dmg, a, 'tornado', { cap: T.cap });
-    const dir = this.chest(b, t2).sub(this.chest(a, t3)); if (dir.lengthSq() < 1e-6) dir.copy(a.aim); else dir.normalize();
-    this.knockback(b, dir, this.punchKb(a, T.kb), T.kbUp / Math.max(1, dir.length() || 1), true, 16);
-    this.punchSfx(1, a, b);
-    return dmg;
+    if (a.isPlayer) a.fovKick = (a.fovKick || 0) + 12;
+    if (!list.length) {
+      this.stats.hits.push({ t: this.t, kind: 'tornado', amount: 0, target: null, attacker: a.key, whiff: true });
+      return 0;
+    }
+    let hits = 0;
+    for (const v of list) {
+      const hdir = V(v.pos.x - a.pos.x, 0, v.pos.z - a.pos.z);
+      if (hdir.lengthSq() < 1e-4) hdir.copy(fwd); else hdir.normalize();
+      const kbSpd = this.punchKb(a, T.kb);
+      const mm = this.hitMomentumMul(v, hdir, kbSpd, T.kbUp);
+      const dmg = this.damage(v, T.dmg * mm, a, 'tornado', { cap: T.cap, momentumMul: mm });
+      this.knockback(v, hdir, kbSpd, T.kbUp, true, 16, dmg > 0 ? a : null);
+      this.punchSfx(1, a, v);
+      hits++;
+    }
+    sonicBoomSound?.(1.15);
+    return hits;
   }
 
   // respawn helpers
@@ -2579,11 +2891,14 @@ export class Combat {
     this.reset(h, p); h.state = 'fly'; h.vel.set(0, 0, 0);
   }
   reset(h, p) {
+    this.clearStompReentry(h);
     if (h.legGrabbing) this.releaseLeg(h); if (h.legGrabbedBy) this.releaseLeg(h.legGrabbedBy);
     h.endSuper?.(); h.endSprint?.(); h.ko = false; h.hp = h.maxHp; h._recoverRoll = null; h._recoverT = 0; h._recoverTried = false; h.ragdoll = null; h.grabbedBy = null; h.grabbing = null; this.clearWarn(h); h.action = null; h.knockT = 0; h.landT = 0; h.legAlpha = undefined;
     if (p) h.pos.copy(p); h.vel.set(0, 0, 0); h.rig.body.rotation.set(0, 0, 0); h.state = h.pos.y > 0.5 ? 'air' : 'ground';
     if (h._prevPos) h._prevPos.copy(h.pos); else h._prevPos = h.pos.clone();
+    if (this.hud && (h === this.player || h === this.hud.momentumTarget || h === this.hud.momentumOwner)) this.hud.clearMomentum?.();
     h.ramHome = null;
+    h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
   }
   inCombat(player, enemies) {
     if (!Array.isArray(enemies)) enemies = [enemies];

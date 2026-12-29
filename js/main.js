@@ -127,8 +127,18 @@ const extraVerts = []; // Vertrumites beyond the canonical A (slot 0) and B (slo
 let menuOpen = false, pausedByMenu = false, menuCursor = 0, menuRepeat = 0, menuStick = 0;
 
 // post-processing: HDR render -> subtle bloom -> ACES tone map + sRGB
+// Skip allocating half-float composer/bloom targets on the safe profile (e.g. Xbox Edge) to save ~26-39 MB VRAM.
 let composer = null, bloom = null;
+function disposeComposer() {
+  if (bloom) { try { bloom.dispose?.(); } catch {} bloom = null; }
+  if (composer) {
+    try { composer.renderTarget1?.dispose?.(); composer.renderTarget2?.dispose?.(); composer.dispose?.(); } catch {}
+    composer = null;
+  }
+}
 function makeComposer() {
+  if (gpuProfile.safe || !usePost) { disposeComposer(); return; }
+  disposeComposer();
   composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
   bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth / 2, innerHeight / 2), 0.22, 0.5, 1.0); composer.addPass(bloom);
@@ -138,21 +148,26 @@ function makeComposer() {
     'vec4 texel = texture2D( tDiffuse, vUv ); if ( any( isnan( texel ) ) || any( isinf( texel ) ) ) texel = vec4( 0.0 ); texel = clamp( texel, 0.0, 64.0 );');
   composer.addPass(new OutputPass());
 }
-makeComposer();
-let usePost = true, view = 1700;
+let usePost = !gpuProfile.safe && gpuProfile.halfFloatRT, view = 1700;
 function resize() {
   const p = quality ? quality.preset.pixel : 1; let pr = Math.min(devicePixelRatio, gpuProfile.safe ? 1 : 1.25) * p;
   if (gpuProfile.safe) pr = Math.min(pr, 1920 / innerWidth, 1080 / innerHeight); // safe profile: internal resolution <= 1920x1080
   // the same colour pipeline on every device (post on or off): ACES tone mapping, fixed exposure, sRGB output
   renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 0.75;
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
-  renderer.setPixelRatio(pr); renderer.setSize(innerWidth, innerHeight); composer.setPixelRatio(pr); composer.setSize(innerWidth, innerHeight);
-  bloom.setSize(innerWidth * pr / 2, innerHeight * pr / 2);
+  renderer.setPixelRatio(pr); renderer.setSize(innerWidth, innerHeight);
+  if (composer) { composer.setPixelRatio(pr); composer.setSize(innerWidth, innerHeight); }
+  if (bloom) bloom.setSize(innerWidth * pr / 2, innerHeight * pr / 2);
 }
 let quality = null;
 quality = new QualityManager(q => {
-  usePost = q.post; view = q.view; world.setQuality(q); city.detailDist = q.detail ?? 600;
-  for (const rt of [composer.renderTarget1, composer.renderTarget2]) { if (rt.samples !== q.msaa) { rt.samples = q.msaa; rt.dispose(); } }
+  usePost = !!q.post && !gpuProfile.safe; view = q.view; world.setQuality(q); city.detailDist = q.detail ?? 600;
+  if (usePost) {
+    if (!composer) makeComposer();
+    if (composer) for (const rt of [composer.renderTarget1, composer.renderTarget2]) { if (rt && rt.samples !== q.msaa) { rt.samples = q.msaa; rt.dispose(); } }
+  } else {
+    disposeComposer();
+  }
   scene.fog.density = 0.00042 * 1700 / q.view;
   for (const h of everyone) if (!h.disposed) h.setQuality?.(q);
   fx.destruction.setQuality(q);
@@ -169,7 +184,7 @@ function setLoad(p, msg) {
   if (loadBar) loadBar.style.width = Math.round(Math.max(0, Math.min(1, p)) * 100) + '%';
   if (msg && loadStatus) loadStatus.textContent = msg;
 }
-const begin = () => { if (!assetsReady || started) return; started = true; start.style.display = 'none'; };
+const begin = () => { if (!assetsReady || started) return; started = true; start.style.display = 'none'; hud.clearMomentum(); };
 start.addEventListener('click', () => { begin(); if (started) renderer.domElement.requestPointerLock?.(); });
 
 function markReady(usedFallback) {
@@ -183,6 +198,12 @@ function markReady(usedFallback) {
 function noShadows(root) { root.traverse(o => { if (o.castShadow || o.receiveShadow) o.castShadow = o.receiveShadow = false; }); }
 // Upload every texture and compile every shader for BOTH heroes (all LOD meshes, glows, jets) up front, so a hero swap never
 // triggers a burst of 2048 texture uploads + shader compiles mid-game (the GPU-memory / stall spike that lost the context on Xbox).
+const restoreBanner = document.getElementById('gfxRestore');
+function setRestoreBanner(msg) {
+  if (!restoreBanner) return;
+  if (msg) { restoreBanner.textContent = msg; restoreBanner.style.display = 'block'; }
+  else { restoreBanner.style.display = 'none'; }
+}
 function prewarm() {
   try {
     if (gpuProfile.safe) eachTexture(scene, t => capTexture(t, gpuProfile.texCap));
@@ -192,13 +213,59 @@ function prewarm() {
     for (const [o, v] of shown) o.visible = v;
   } catch (e) { console.warn('prewarm failed', e); }
 }
+let prewarmToken = 0;
+// Spread post-restore texture uploads & shader compiles across frames so Xbox Edge doesn't stall for ~10s on recovery.
+function prewarmAsync(onDone) {
+  const token = ++prewarmToken;
+  gfx.prewarming = true;
+  setRestoreBanner('Restoring graphics…');
+  const queue = [];
+  const seen = new Set();
+  try {
+    eachTexture(scene, t => {
+      if (!t || seen.has(t)) return;
+      seen.add(t);
+      if (gpuProfile.safe) capTexture(t, gpuProfile.texCap);
+      queue.push(t);
+    });
+  } catch (e) { console.warn('prewarmAsync scan failed', e); }
+  let qi = 0;
+  const BATCH = 6;
+  const finish = () => {
+    if (token !== prewarmToken) return;
+    gfx.prewarming = false;
+    setRestoreBanner(null);
+    onDone?.();
+  };
+  const compileStep = () => {
+    if (token !== prewarmToken || contextLost) return;
+    try {
+      if (typeof renderer.compileAsync === 'function') {
+        Promise.resolve(renderer.compileAsync(scene, camera)).then(finish, e => { console.warn('compileAsync failed', e); finish(); });
+      } else {
+        renderer.compile(scene, camera);
+        finish();
+      }
+    } catch (e) { console.warn('prewarmAsync compile failed', e); finish(); }
+  };
+  const pump = () => {
+    if (token !== prewarmToken || contextLost) return;
+    try {
+      const end = Math.min(queue.length, qi + BATCH);
+      for (; qi < end; qi++) renderer.initTexture(queue[qi]);
+    } catch (e) { console.warn('prewarmAsync initTexture failed', e); qi = queue.length; }
+    if (qi < queue.length) requestAnimationFrame(pump);
+    else requestAnimationFrame(compileStep);
+  };
+  requestAnimationFrame(pump);
+}
 // ---- WebGL safety net -------------------------------------------------------------------------------------------------
 // Context loss (GPU reset / out of memory on consoles): keep the page alive, then rebuild every GPU resource. three.js re-creates
 // its GL state on restore and re-uploads image textures / geometry from their CPU copies on first use; what it cannot restore is
 // (a) the sky IBL (a render target), (b) the post-processing targets, (c) canvas textures whose canvas was wiped, so those are
 // rebuilt here. If the context never comes back, or the first frames are blank, a brand-new renderer + canvas is created.
-let contextLost = false, contextLosses = 0, lostAt = 0, rebuilding = false, renderErrors = 0, frameNo = 0, blankStreak = 0, recoverStage = 0, lastProbe = 0;
-const gfx = { restores: 0, rebuilds: 0, blankFrames: 0, probes: 0, lastProbe: null, recoveries: [] };
+let contextLost = false, contextLosses = 0, lostAt = 0, rebuilding = false, renderErrors = 0, frameNo = 0, blankStreak = 0, recoverStage = 0, lastProbe = 0, justRendered = false;
+const gfx = { restores: 0, rebuilds: 0, blankFrames: 0, probes: 0, lastProbe: null, recoveries: [], prewarming: false };
 let canvasAbort = null;
 function attachCanvas() {
   canvasAbort?.abort(); canvasAbort = new AbortController(); const sig = { signal: canvasAbort.signal }, cv = renderer.domElement;
@@ -210,6 +277,8 @@ attachCanvas();
 function onContextLost(how) {
   if (contextLost) return;
   contextLost = true; contextLosses++; lostAt = performance.now(); diag.counts.lost++;
+  prewarmToken++; gfx.prewarming = false;
+  setRestoreBanner('Restoring graphics…');
   diag.event('lost', `${how}, #${contextLosses}, tex ${renderer.info.memory.textures}, geom ${renderer.info.memory.geometries}`, 'warn');
   diag.note('Graphics context lost - recovering...', 0, true);
 }
@@ -224,7 +293,7 @@ function rebuildGpuResources(reason) {
   for (const m of mats) { for (const k of TEX_KEYS) visit(m[k]); if (m.uniforms) for (const u of Object.values(m.uniforms)) if (u?.value?.isTexture) visit(u.value); if (m.userData?.uThrugPartTex) visit(m.userData.uThrugPartTex); m.needsUpdate = true; }
   out.textures = seen.size; out.materials = mats.size;
   world.buildEnv(renderer); // the sky IBL lives only on the GPU: without it every surface renders dark
-  if (composer) for (const rt of [composer.renderTarget1, composer.renderTarget2]) rt.dispose();
+  if (composer) for (const rt of [composer.renderTarget1, composer.renderTarget2]) rt?.dispose();
   return out;
 }
 function onContextRestored(how) {
@@ -234,37 +303,47 @@ function onContextRestored(how) {
   const r = rebuildGpuResources('restore');
   if (contextLosses >= 2 && quality.level > 0) { quality.auto = false; quality.level = 0; } // keeps losing it: drop to Low
   if (!quality.safe && contextLosses >= 1) { quality.safe = true; gpuProfile.safe = true; gpuProfile.texCap = 1024; } // first loss: switch to the safe profile
-  quality.apply(quality.preset); prewarm();
+  quality.apply(quality.preset);
   blankStreak = 0; frameNo = Math.min(frameNo, 4); // re-check the first frames after a restore
   diag.counts.restored++; diag.event('restored', `${how} after ${Math.round(performance.now() - lostAt)} ms; ${r.textures} tex, ${r.materials} mats, canvas wiped ${r.canvas.wiped}`);
-  diag.clearNote(); diag.note('Graphics restored', 4000);
-  hud.say(`Graphics restored (${quality.preset.name})`); console.warn('WebGL context restored');
+  prewarmAsync(() => {
+    diag.clearNote(); diag.note('Graphics restored', 4000);
+    hud.say(`Graphics restored (${quality.preset.name})`); console.warn('WebGL context restored');
+  });
 }
 // last resort: new WebGLRenderer + new canvas (the old context is dropped). All GPU state is per-renderer, so everything re-uploads.
 function hardRebuild(reason) {
   if (rebuilding) return false; rebuilding = true; gfx.rebuilds++; diag.counts.rebuilds++;
+  setRestoreBanner('Restoring graphics…');
   diag.event('rebuild', reason, 'warn'); diag.note('Graphics rebuild: ' + reason, 0, true);
   const old = renderer, oldComposer = composer;
   try {
     const r = makeRenderer(); old.domElement.replaceWith(r.domElement);
     canvasAbort?.abort(); renderer = r; attachCanvas();
-    try { oldComposer.renderTarget1.dispose(); oldComposer.renderTarget2.dispose(); } catch (e) {}
+    try { oldComposer?.renderTarget1?.dispose?.(); oldComposer?.renderTarget2?.dispose?.(); oldComposer?.dispose?.(); } catch (e) {}
+    composer = null; bloom = null;
     try { old.dispose(); old.forceContextLoss?.(); } catch (e) {}
-    makeComposer(); contextLost = false;
-    rebuildGpuResources('rebuild'); quality.apply(quality.preset); prewarm();
-    blankStreak = 0; frameNo = 0; diag.clearNote(); diag.note('Graphics rebuilt', 5000);
+    if (usePost && !gpuProfile.safe) makeComposer();
+    contextLost = false;
+    rebuildGpuResources('rebuild'); quality.apply(quality.preset);
+    blankStreak = 0; frameNo = 0;
+    prewarmAsync(() => { diag.clearNote(); diag.note('Graphics rebuilt', 5000); });
     return true;
   } catch (e) {
-    renderer = old; composer = oldComposer; diag.error('rebuild failed: ' + (e.message || e)); diag.clearNote(); return false;
+    renderer = old; composer = oldComposer; diag.error('rebuild failed: ' + (e.message || e)); diag.clearNote(); setRestoreBanner(null); return false;
   } finally { rebuilding = false; }
 }
 // Is the frame we just drew blank (uniform white / black / transparent)? Samples 5 pixels straight from the drawing buffer.
-function probeFrame() {
+function probeFrame(fromRender = false) {
   try {
+    if (!fromRender && !justRendered) return null;
     const gl = renderer.getContext(); if (gl.isContextLost() || renderer.getRenderTarget()) return null;
-    const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight, px = new Uint8Array(4), seen = [];
+    const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+    if (!w || !h) return null;
+    const px = new Uint8Array(4), seen = [];
     for (const [fx, fy] of [[0.5, 0.5], [0.25, 0.3], [0.75, 0.3], [0.3, 0.75], [0.7, 0.75]]) { gl.readPixels(Math.floor(w * fx), Math.floor(h * fy), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); seen.push([...px]); }
     const err = gl.getError();
+    if (err !== 0) { gfx.lastProbe = { blank: null, p0: seen[0], err, frame: frameNo, seen }; return null; }
     const same = seen.every(p => p.every((v, i) => Math.abs(v - seen[0][i]) <= 1)), p0 = seen[0];
     const blank = same && (p0[3] === 0 || Math.min(p0[0], p0[1], p0[2]) >= 250 || Math.max(p0[0], p0[1], p0[2]) <= 1);
     gfx.lastProbe = { blank, p0, err, frame: frameNo, seen };
@@ -275,14 +354,14 @@ const PROBE_FRAMES = new Set([3, 8, 20, 45, 90, 180]);
 function afterRender() {
   frameNo++;
   if (!PROBE_FRAMES.has(frameNo) && frameNo % 1200 !== 0) return;
-  if (!assetsReady) return; gfx.probes++;
-  const blank = probeFrame(); if (blank === null) return;
+  if (!assetsReady || gfx.prewarming) return; gfx.probes++;
+  const blank = probeFrame(true); if (blank === null) return;
   if (!blank) { blankStreak = 0; return; }
   blankStreak++; gfx.blankFrames++; diag.counts.blank++; diag.event('blank', `frame ${frameNo} (${gfx.lastProbe.p0.join(',')})`, 'warn');
   if (blankStreak < 2) { frameNo = Math.max(0, frameNo - 4); return; } // look again a few frames later
   blankStreak = 0; recoverStage++;
   gfx.recoveries.push(recoverStage);
-  if (recoverStage === 1) { diag.note('Blank frame - rebuilding GPU resources', 5000); rebuildGpuResources('blank'); prewarm(); frameNo = 0; }
+  if (recoverStage === 1) { diag.note('Blank frame - rebuilding GPU resources', 5000); rebuildGpuResources('blank'); prewarmAsync(); frameNo = 0; }
   else if (recoverStage <= 3) hardRebuild('blank frame x' + recoverStage);
   else diag.note('Graphics still blank - see F3 diagnostics', 0, true);
 }
@@ -290,7 +369,7 @@ gfx.restartProbes = () => { frameNo = 0; blankStreak = 0; };
 function watchdog() { // runs every frame, also while rendering is skipped
   const gl = renderer.getContext();
   if (!contextLost && gl.isContextLost()) onContextLost('polled');          // the event never reached us
-  if (contextLost && !rebuilding && performance.now() - lostAt > 4000 && gfx.rebuilds < 3) { lostAt = performance.now(); hardRebuild('context not restored'); }
+  if (contextLost && !rebuilding && performance.now() - lostAt > 9000 && gfx.rebuilds < 3) { lostAt = performance.now(); hardRebuild('context not restored'); }
 }
 diag.provider = (() => { let cache = null, at = 0; return () => {
   if (cache && performance.now() - at < 2000) return cache; at = performance.now();
@@ -353,6 +432,10 @@ function switchHero(toKey) {
   }
   else { a.setVisible(false); a.parked = true; }
   b.parked = false; b.setVisible(true); b.isPlayer = true;
+  hud.clearMomentum(true);
+  combat.clearStompReentry(a);
+  combat.clearStompReentry(b);
+  combat.player = b;
   idx = heroes.indexOf(b);
   Hero.audioHero = b; // looping flight sounds follow the swap immediately (no leftover ally Thrug wind)
   if (ally === b) { ally = null; combat.ally = null; }
@@ -1117,10 +1200,10 @@ const clock = new THREE.Clock();
 let paused = false;
 function render() {
   watchdog(); if (contextLost || rebuilding) return;
-  try { if (usePost) composer.render(); else renderer.render(scene, camera); renderErrors = 0; afterRender(); }
+  try { if (usePost && composer) composer.render(); else renderer.render(scene, camera); justRendered = true; renderErrors = 0; afterRender(); justRendered = false; }
   catch (e) { // a failed render (lost / out-of-memory GPU) must not kill the game loop: retry, then rebuild
     renderErrors++; diag.error('render: ' + (e.message || e));
-    if (renderErrors === 3) { rebuildGpuResources('render errors'); prewarm(); } else if (renderErrors === 6) hardRebuild('render keeps failing');
+    if (renderErrors === 3) { rebuildGpuResources('render errors'); prewarmAsync(); } else if (renderErrors === 6) hardRebuild('render keeps failing');
   }
 }
 function frame() {

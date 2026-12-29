@@ -14,6 +14,7 @@ function softTexture0(kind) {
 }
 export class Particles {
   constructor(scene, max, opts) {
+    this.embers = !!opts.embers;
     this.max = max; this.i = 0; this.drag = opts.drag ?? 2.5; this.fadeColor = opts.additive;
     this.pos = new Float32Array(max * 3); this.col = new Float32Array(max * 3);
     this.vel = new Float32Array(max * 3); this.life = new Float32Array(max); this.maxLife = new Float32Array(max);
@@ -22,6 +23,15 @@ export class Particles {
     g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3)); g.setAttribute('color', new THREE.BufferAttribute(this.col, 3));
     this.mat = new THREE.PointsMaterial({ size: opts.size, map: softTexture(opts.additive ? 'fire' : 'smoke'), vertexColors: true, transparent: true, depthWrite: false,
       blending: opts.additive ? THREE.AdditiveBlending : THREE.NormalBlending, opacity: opts.opacity ?? 1 });
+    if (this.embers) {
+      this.alpha = new Float32Array(max);
+      g.setAttribute('emberAlpha', new THREE.BufferAttribute(this.alpha, 1));
+      this.mat.onBeforeCompile = shader => {
+        shader.vertexShader = 'attribute float emberAlpha; varying float vEmberAlpha;\n' + shader.vertexShader.replace('void main() {', 'void main() {\n vEmberAlpha = emberAlpha;');
+        shader.fragmentShader = 'varying float vEmberAlpha;\n' + shader.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n diffuseColor.a *= vEmberAlpha;');
+      };
+      this.mat.customProgramCacheKey = () => 'reentry-ember-alpha';
+    }
     this.points = new THREE.Points(g, this.mat); this.points.frustumCulled = false; scene.add(this.points);
     for (let k = 0; k < max; k++) this.pos[k * 3 + 1] = -9999;
   }
@@ -38,10 +48,17 @@ export class Particles {
       this.vel[o] *= dr; this.vel[o + 1] = this.vel[o + 1] * dr + accY * dt; this.vel[o + 2] *= dr;
       this.pos[o] += this.vel[o] * dt; this.pos[o + 1] += this.vel[o + 1] * dt; this.pos[o + 2] += this.vel[o + 2] * dt;
       const f = this.fadeColor ? (1 - t) * (1 - t) : Math.min(1, (1 - t) * 1.6);
+      if (this.embers) {
+        this.alpha[k] = 1 - t;
+        for (let a = 0; a < 3; a++) this.col[o + a] = this.c0[o + a] * (1 - t) + this.c1[o + a] * t;
+        if (this.life[k] <= 0) this.pos[o + 1] = -9999;
+        continue;
+      }
       for (let a = 0; a < 3; a++) this.col[o + a] = (this.c0[o + a] * (1 - t) + this.c1[o + a] * t) * f;
       if (this.life[k] <= 0) this.pos[o + 1] = -9999;
     }
     this.points.geometry.attributes.position.needsUpdate = true; this.points.geometry.attributes.color.needsUpdate = true;
+    if (this.embers) this.points.geometry.attributes.emberAlpha.needsUpdate = true;
   }
 }
 function crackTexture() { return guarded(crackTexture0); }
@@ -92,6 +109,43 @@ class Streaks {
     this.lines.geometry.attributes.position.needsUpdate = true; this.lines.geometry.attributes.color.needsUpdate = true;
   }
 }
+// Sleek bow-shock shell: nose at +Y, trailing skirt towards -Y.
+function makeReentryGeo(radius, length, noseY) {
+  const pts = [], N = 12;
+  for (let i = 0; i <= N; i++) {
+    const u = i / N;
+    const r = Math.max(0.015, radius * Math.sin(Math.min(1, u / 0.42) * Math.PI * 0.5) * (u > 0.42 ? 1 - 0.38 * (u - 0.42) / 0.58 : 1));
+    pts.push(new THREE.Vector2(r, noseY - length * u));
+  }
+  return new THREE.LatheGeometry(pts, 20);
+}
+function makeReentryMat(layer) {
+  return new THREE.ShaderMaterial({
+    uniforms: { t: { value: 0 }, intensity: { value: 0 }, layer: { value: layer } },
+    transparent: true, depthWrite: false, blending: THREE.NormalBlending, side: THREE.DoubleSide,
+    vertexShader: `varying vec2 vUv; varying float vRim; uniform float t;
+      void main(){ vUv = uv; vec3 p = position; float a = uv.x * 6.2831853;
+        float w = 1.0 + uv.y * uv.y * 0.10 * sin(a * 5.0 - uv.y * 12.0 + t * 19.0);
+        p.xz *= w; vec4 mv = modelViewMatrix * vec4(p, 1.0);
+        vRim = 1.0 - abs(dot(normalize(normalMatrix * normal), normalize(-mv.xyz)));
+        gl_Position = projectionMatrix * mv; }`,
+    fragmentShader: `varying vec2 vUv; varying float vRim; uniform float t; uniform float intensity; uniform float layer;
+      void main(){ float u = vUv.y; float a = vUv.x * 6.2831853;
+        float flame = 0.5 + 0.5 * sin(a * 5.0 + u * 13.0 - t * 17.0);
+        float flame2 = 0.5 + 0.5 * sin(a * 9.0 - u * 19.0 + t * 23.0);
+        float tail = 1.0 - smoothstep(0.48 + 0.16 * flame, 1.0, u);
+        float rim = pow(clamp(vRim, 0.0, 1.0), 1.65);
+        float nose = (1.0 - smoothstep(0.0, 0.20, u)) * 0.12;
+        float alpha = (0.012 + 0.68 * rim + nose) * tail * (0.64 + 0.22 * flame + 0.14 * flame2) * intensity * layer;
+        vec3 c = mix(vec3(1.0, 0.25, 0.008), vec3(1.0, 0.09, 0.002), smoothstep(0.05, 0.48, u));
+        c = mix(c, vec3(0.72, 0.025, 0.002), smoothstep(0.45, 0.95, u));
+        c = mix(c, vec3(1.0, 0.40, 0.025), (1.0 - smoothstep(0.0, 0.16, u)) * rim * 0.65);
+        gl_FragColor = vec4(c, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`
+  });
+}
 export class Effects {
   constructor(scene) {
     this.scene = scene;
@@ -111,6 +165,25 @@ export class Effects {
     this.coneGeo = new THREE.ConeGeometry(1, 1, 48, 1, true); this.coneGeo.translate(0, -0.5, 0); // apex at origin, opening towards -Y
     this.streaks = new Streaks(scene); this.streakTint = new THREE.Color(1.4, 1.5, 1.7);
     this.destruction = new Destruction(scene);
+    // Pooled atmospheric re-entry bow-shock shells (shared geometry + pre-created materials, zero per-frame allocations)
+    this.reentryOuterGeo = makeReentryGeo(1.02, 2.85, 1.20);
+    this.reentryCoreGeo = makeReentryGeo(0.84, 2.30, 1.08);
+    this.reentryPool = [];
+    for (let i = 0; i < 6; i++) {
+      const group = new THREE.Group(); group.visible = false; group.frustumCulled = false; group.renderOrder = 7;
+      const outer = new THREE.Mesh(this.reentryOuterGeo, makeReentryMat(1)); outer.frustumCulled = false; outer.renderOrder = 7;
+      const core = new THREE.Mesh(this.reentryCoreGeo, makeReentryMat(0.38)); core.frustumCulled = false; core.renderOrder = 7.1;
+      group.add(outer, core); scene.add(group);
+      this.reentryPool.push({ group, outer, core, owner: null, active: false, spin: i * 1.1 });
+    }
+    this.reentryEmbers = new Particles(scene, 700, { additive: false, embers: true, size: 0.32, opacity: 0.92, drag: 0.8 });
+    this.reentryEmbers.points.visible = false;
+    this.reentryEmbers.points.renderOrder = 7.2;
+    this.reentryEmberT = 0;
+    this._reDir = new THREE.Vector3(); this._reU = new THREE.Vector3(); this._reW = new THREE.Vector3();
+    this._reP = new THREE.Vector3(); this._reV = new THREE.Vector3();
+    this._reC0 = new THREE.Color(1.0, 0.16, 0.004); this._reC1 = new THREE.Color(0.48, 0.012, 0.001);
+    this._reE0 = new THREE.Color(1.0, 0.065, 0.002); this._reE1 = new THREE.Color(0.35, 0.006, 0.001);
   }
   shockwave(p, color = 0xffffff, maxR = 25) {
     const m = new THREE.Mesh(this.ringGeo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.6, side: THREE.DoubleSide, depthWrite: false }));
@@ -168,6 +241,25 @@ export class Effects {
       this.spark.emit(pos, V, 0.6 + Math.random() * 0.9, e0, e1); }
     for (let i = 0; i < 70; i++) { V.set(Math.random() * 2 - 1, Math.random() * 1.2, Math.random() * 2 - 1).normalize().multiplyScalar(10 + Math.random() * 18); this.dust.emit(pos, V, 1.2 + Math.random() * 1.2, s0, s1); }
     this.flash(pos, 0xff5a10, 140, 0.6);
+  }
+  // mini Tiger flight explosion (air-punch impact): same fireball / rings / embers as fireExplosion, scaled down, Xbox-light
+  fireExplosionMini(pos, dir, k = 0.35) {
+    const d = dir.clone().normalize();
+    if (!this.fbGeo) this.fbGeo = new THREE.SphereGeometry(1, 24, 16);
+    this.fireballs = this.fireballs || [];
+    for (const [col, dur, R, op] of [[new THREE.Color(2.6, 0.7, 0.08), 0.32, 9 * k, 0.9], [new THREE.Color(1.5, 0.22, 0.02), 0.5, 14 * k, 0.55]]) {
+      const m = new THREE.Mesh(this.fbGeo, new THREE.MeshBasicMaterial({ map: this.vaporTex, color: col, transparent: true, opacity: op, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
+      m.position.copy(pos); m.scale.setScalar(1); m.frustumCulled = false; this.scene.add(m); this.fireballs.push({ m, t: 0, dur, R, op, follow: null, off: null });
+    }
+    this.shockwaveOriented(pos, d, 0xff7a20, 85 * k, 0.45, 0.85);
+    this.shockwaveOriented(P.copy(pos).addScaledVector(d, -1), d, 0xffc040, 55 * k, 0.4, 0.7);
+    const f0 = new THREE.Color(3.2, 1.1, 0.15), f1 = new THREE.Color(1.6, 0.16, 0.02), e0 = new THREE.Color(4, 1.3, 0.2), e1 = new THREE.Color(1.2, 0.12, 0.01), s0 = new THREE.Color(0x4a3a30), s1 = new THREE.Color(0x201a16);
+    for (let i = 0; i < 90; i++) { V.set(Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() * 2 - 1).normalize().multiplyScalar((20 + Math.random() * 45) * k * 1.4).addScaledVector(d, 6);
+      this.fire.emit(pos, V, 0.25 + Math.random() * 0.3, f0, f1); }
+    for (let i = 0; i < 36; i++) { V.set(Math.random() * 2 - 1, Math.random() * 1.6 - 0.4, Math.random() * 2 - 1).normalize().multiplyScalar((60 + Math.random() * 90) * k).addScaledVector(d, 12);
+      this.spark.emit(pos, V, 0.4 + Math.random() * 0.5, e0, e1); }
+    for (let i = 0; i < 10; i++) { V.set(Math.random() * 2 - 1, Math.random() * 1.2, Math.random() * 2 - 1).normalize().multiplyScalar(4 + Math.random() * 7); this.dust.emit(pos, V, 0.8 + Math.random() * 0.8, s0, s1); }
+    this.flash(pos, 0xff5a10, 70, 0.3);
   }
   speedLines(dt, center, vel, on, fire) { this.streakTint.setRGB(fire ? 1.8 : 1.4, fire ? 1.1 : 1.5, fire ? 0.6 : 1.7); this.streaks.update(dt, center, vel, on ? 1 : 0, this.streakTint); }
   dustBurst(p, n = 60, speed = 25) {
@@ -253,7 +345,91 @@ export class Effects {
       this.gale.emit(this.galeP, this.galeV, 0.22 + Math.random() * 0.22, this.galeC0, this.galeC1);
     }
   }
+  // Atmospheric re-entry bow-shock: translucent fiery rim and orange/red embers along -velDir.
+  setReentry(owner, pos, vel, intensity, dt = 1 / 60) {
+    let rig = null, free = null;
+    for (let i = 0; i < this.reentryPool.length; i++) {
+      const r = this.reentryPool[i];
+      if (r.owner === owner) rig = r;
+      if (!r.active && !free) free = r;
+    }
+    const spdSq = vel ? vel.lengthSq() : 0;
+    if (!intensity || intensity <= 0.01 || spdSq < 1) {
+      if (rig) { rig.group.visible = false; rig.owner = null; rig.active = false; }
+      return;
+    }
+    if (!rig) {
+      if (!free) return;
+      rig = free;
+    }
+    rig.owner = owner; rig.active = true;
+    const d = this._reDir.copy(vel).normalize();
+    rig.group.position.copy(pos);
+    if (d.y < -0.999) rig.group.quaternion.set(1, 0, 0, 0);
+    else rig.group.quaternion.setFromUnitVectors(UP, d);
+    rig.spin += dt * (5 + 7 * intensity);
+    const flick = 0.92 + 0.08 * Math.sin(rig.spin * 3.7) * Math.cos(rig.spin * 2.1);
+    const body = owner?.def?.height ? THREE.MathUtils.clamp(owner.def.height / 1.83, 0.85, 1.8) : 1;
+    const sc = body * (0.92 + 0.08 * intensity);
+    rig.group.scale.set(sc, sc * (0.96 + 0.08 * intensity), sc);
+    rig.outer.rotation.y = rig.spin;
+    rig.core.rotation.y = -rig.spin * 1.45;
+    let nearCam = 1;
+    if (this.viewer) {
+      const dist = this.viewer.position.distanceTo(pos);
+      nearCam = THREE.MathUtils.clamp((dist - 1.5) / 3.5, 0.15, 1);
+    }
+    rig.outer.material.uniforms.t.value = rig.spin;
+    rig.core.material.uniforms.t.value = rig.spin + 1.7;
+    rig.outer.material.uniforms.intensity.value = Math.min(1, intensity) * flick * nearCam;
+    rig.core.material.uniforms.intensity.value = Math.min(1, intensity) * flick * nearCam;
+    rig.group.visible = true;
+    const ref = Math.abs(d.y) < 0.9 ? UP : this._reW.set(1, 0, 0);
+    const u = this._reU.crossVectors(d, ref).normalize();
+    const w = this._reW.crossVectors(d, u).normalize();
+    const n = Math.max(1, Math.round((3 + 7 * intensity) * Math.min(2, dt * 60)));
+    const speed = Math.sqrt(spdSq);
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, rad = (0.45 + Math.random() * 0.48) * body;
+      this._reP.copy(pos).addScaledVector(d, (0.15 - Math.random() * 1.5) * body)
+        .addScaledVector(u, Math.cos(a) * rad).addScaledVector(w, Math.sin(a) * rad);
+      this._reV.copy(d).multiplyScalar(Math.min(speed * 0.72, 330))
+        .addScaledVector(u, Math.cos(a) * (2 + Math.random() * 4))
+        .addScaledVector(w, Math.sin(a) * (2 + Math.random() * 4));
+      this.reentryEmbers.emit(this._reP, this._reV, 0.10 + Math.random() * 0.16,
+        i % 3 === 0 ? this._reE0 : this._reC0, i % 3 === 0 ? this._reE1 : this._reC1);
+    }
+    this.reentryEmberT = 0.3;
+    this.reentryEmbers.points.visible = true;
+  }
+  clearReentry(owner) {
+    if (!this.reentryPool) return;
+    for (const r of this.reentryPool) {
+      if (!owner || r.owner === owner) { r.group.visible = false; r.owner = null; r.active = false; }
+    }
+  }
+  reentryImpact(pos, normal, intensity = 1) {
+    const k = Math.max(0.4, Math.min(1.4, intensity));
+    const n = normal && normal.lengthSq() > 1e-6 ? normal.clone().normalize() : UP.clone();
+    this.shockwaveOriented(pos.clone().addScaledVector(n, 0.35), n, 0xff8a2a, 42 + 34 * k, 0.65, 0.9);
+    this.shockwave(pos.clone().setY(Math.max(0.15, pos.y)), 0xff6a18, 34 + 28 * k);
+    this.flash(pos, 0xff7218, 125 * k, 0.42);
+    const nF = Math.round(90 * k), nE = Math.round(60 * k);
+    for (let i = 0; i < nF; i++) {
+      this._reV.set(Math.random() * 2 - 1, Math.random() * 1.4 - 0.2, Math.random() * 2 - 1).normalize().multiplyScalar(14 + Math.random() * 34 * k).addScaledVector(n, 10 * k);
+      this.fire.emit(pos, this._reV, 0.32 + Math.random() * 0.42, this._reC0, this._reC1);
+    }
+    for (let i = 0; i < nE; i++) {
+      this._reV.set(Math.random() * 2 - 1, Math.random() * 1.5 - 0.2, Math.random() * 2 - 1).normalize().multiplyScalar(24 + Math.random() * 58 * k).addScaledVector(n, 14 * k);
+      this.spark.emit(pos, this._reV, 0.4 + Math.random() * 0.6, this._reE0, this._reE1);
+    }
+  }
   update(dt) {
+    if (this.reentryEmbers.points.visible) {
+      this.reentryEmbers.update(dt, 0);
+      this.reentryEmberT -= dt;
+      if (this.reentryEmberT <= 0) this.reentryEmbers.points.visible = false;
+    }
     this.debris.update(dt, -30); this.spark.update(dt, -12); this.destruction.update(dt);
     if (this.gale) this.gale.update(dt, 2);
     if (this.bloodPts) this.bloodPts.update(dt, -18);

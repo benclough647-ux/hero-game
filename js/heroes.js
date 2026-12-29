@@ -12,6 +12,8 @@ import { LightningTrail } from './blackfeud.js';
 // and traversal physics. Capes are part of the GLBs; the old verlet capes stay on the fallback only.
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 const GRAV = 32;
+// Free-fall terminal velocity & high-altitude acceleration (shared with combat.js MOMENTUM)
+export const FALL_PHYSICS = { maxSpeed: 240, boostStart: 35, gravMax: 58 };
 const phys = (o) => new THREE.MeshPhysicalMaterial(o);
 function mk(geo, mat, x, y, z, parent, sx = 1, sy = 1, sz = 1) { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.scale.set(sx, sy, sz); parent.add(m); return m; }
 const SPH = new THREE.SphereGeometry(1, 32, 20);
@@ -489,8 +491,9 @@ const RAG_JOINTS = [
   ['shin.L', 'knee', 6, 3, 0.42],
   ['shin.R', 'knee', 6, 3, 0.42],
 ];
+const lockedHitReact = h => !!(h.grabbedBy || h.legGrabbedBy || h.slammedBy || h.finishedBy);
 const RAG_CLOTH = ['cape_L1', 'cape_L2', 'cape_L3', 'cape_L4', 'cape_M1', 'cape_M2', 'cape_M3', 'cape_M4', 'cape_R1', 'cape_R2', 'cape_R3', 'cape_R4', 'tail1', 'tail2', 'tail3'];
-const _rq = new THREE.Quaternion(), _rqi = new THREE.Quaternion(), _rd = new THREE.Vector3(), _rp = new THREE.Vector3(), _rr = new THREE.Vector3(), _ra = new THREE.Vector3(), _rt = new THREE.Vector3(), _rg = new THREE.Vector3(), _rw = new THREE.Vector3(), _rdw = new THREE.Vector3(), _rhip = new THREE.Vector3();
+const _rq = new THREE.Quaternion(), _rqi = new THREE.Quaternion(), _rd = new THREE.Vector3(), _rp = new THREE.Vector3(), _rr = new THREE.Vector3(), _ra = new THREE.Vector3(), _rt = new THREE.Vector3(), _rg = new THREE.Vector3(), _rw = new THREE.Vector3(), _rdw = new THREE.Vector3(), _rhip = new THREE.Vector3(), _rf1 = new THREE.Vector3(), _rf2 = new THREE.Vector3(), _rf3 = new THREE.Vector3();
 function buildRagdoll(B, root, clips) {
   const animated = new Set(); for (const c of Object.values(clips)) for (const t of c.tracks) animated.add(t.name.split('.').slice(0, -1).join('.').replace(/[.\s]/g, ''));
   root.updateMatrixWorld(true);
@@ -511,7 +514,24 @@ function buildRagdoll(B, root, clips) {
       L = best.ax === 'x' ? (best.sg > 0 ? [0, max, -s, s, -s, s] : [-max, 0, -s, s, -s, s]) : (best.sg > 0 ? [-s, s, -s, s, 0, max] : [-s, s, -s, s, -max, 0]);
       L.hinge = best.ax + (best.sg > 0 ? '+' : '-');
     }
-    joints.push({ name, bone, lim: L, k, c, len, cloth: !!cloth, th: new THREE.Vector3(), w: new THREE.Vector3(), rest: animated.has(name.replace(/[.\s]/g, '')) ? null : bone.quaternion.clone() });
+    // Hit reactions: firmer limbs that still swing, without folding elbows/knees or twisting on a bounce.
+    let hitLim = null, hitK = k, hitC = c;
+    if (!cloth && (name.startsWith('upper_arm') || name.startsWith('forearm') || name.startsWith('thigh') || name.startsWith('shin'))) {
+      if (lim === 'elbow' || lim === 'knee') {
+        const max = lim === 'elbow' ? 0.48 : 0.42;
+        hitLim = [0, 1, 2].flatMap(i => {
+          const hinge = Math.max(Math.abs(L[i * 2]), Math.abs(L[i * 2 + 1])) > 1;
+          if (!hinge) return [-0.10, 0.10];
+          return L[i * 2 + 1] > 0.12 ? [0, max] : [-max, 0];
+        });
+        hitK = lim === 'elbow' ? 8 : 12; hitC = lim === 'elbow' ? 3.6 : 4.4;
+      } else if (name.startsWith('upper_arm')) {
+        hitLim = [-0.65, 0.65, -0.30, 0.30, -0.60, 0.60]; hitK = 6; hitC = 3.2;
+      } else {
+        hitLim = [-0.50, 0.50, -0.22, 0.22, -0.35, 0.35]; hitK = 11; hitC = 4.2;
+      }
+    }
+    joints.push({ name, bone, lim: L, k, c, len, cloth: !!cloth, hitLim, hitK, hitC, th: new THREE.Vector3(), w: new THREE.Vector3(), rest: animated.has(name.replace(/[.\s]/g, '')) ? null : bone.quaternion.clone() });
   };
   for (const [n, l, k, c, len] of RAG_JOINTS) add(n, l, k, c, len);
   for (const n of RAG_CLOTH) add(n, n.startsWith('tail') ? [-1.0, 1.0, -0.8, 0.8, -1.0, 1.0] : [-1.4, 1.2, -0.25, 0.25, -0.5, 0.5], 3, 1.6, n.startsWith('tail') ? 0.14 : 0.34, true);
@@ -704,6 +724,7 @@ export class Hero {
     // combat state
     this.hp = this.def.hp ?? MAX_HP; this.maxHp = this.def.hp ?? MAX_HP; this.invulnT = 0; this.slammedBy = null; this.knockT = 0; this.action = null; this.cd = { blast: 0, tackle: 0, punch: 0, dodge: 0, recover: 0, tornado: 0 };
     this.ragdoll = null; this.grabbedBy = null; this.grabbing = null; this.ko = false; this.aim = V(0, 0, 1); this.shoulders = null;
+    this.hitReact = { active: false, w: 0, peak: 0, t: 0, dur: 0.55, dx: 0, dy: 0, dz: 1, seed: 0, rag: false, control: false };
     this.arm = { rx: 0, rz: 0, lx: 0, lz: 0 }; this.upright = 0; this.lastHitT = -99;
     this.superSpeed = false; this.superT = 0; this.superIdle = 0; this.boomKick = 0; this.visibleFlag = true;
     if (this.def.style === 'fire') { // world-space flame jets that follow the hand/foot anchors
@@ -976,12 +997,13 @@ export class Hero {
         }
         if (this.charge > 0 && has('crouch')) { const c = Math.min(1, this.charge * 2); tgt.idle *= 1 - c; tgt.run *= 1 - c; if (tgt.run_sprint) tgt.run_sprint *= 1 - c; tgt.crouch = c; drive('crouch', 0.42); }
       } else if (this.state === 'air') tgt.air = 1;
-      else if (act && act.beam) { tgt.fly_hover = 1; } // beam in flight: the body stands upright, so drop the cruise pose (Centurion's raised fist) and brace in the hover stance
+      else if (act && (act.beam || act.type === 'tornado')) { tgt.fly_hover = 1; } // beam / tornado in flight: stand upright in hover stance
       else if (has('fly_boost')) { const bz = this.boostBlend; tgt.fly_hover = 1 - fb; tgt.fly_fast = fb * (1 - bz); tgt.fly_boost = fb * bz; } // Tiger: hover -> cruise -> full burn
       else { tgt.fly_hover = 1 - fb; tgt.fly_fast = fb; }
       this.remapFlyClips(tgt, has);
       const hold = act && act.type === 'tackle' && act.mode && act.mode !== 'drive';
       if (act && act.type === 'counter' && has(act.clip)) { over = act.clip; overW = 1; drive(act.clip, act.t); } // grab counter (kick / slam / leg-grab curl punch), flip included
+      else if (act && act.type === 'tornado' && act.uppercut && has('uppercut')) { over = 'uppercut'; overW = 1; drive('uppercut', act.uppercutT); } // Thrug tornado uppercut finisher
       else if (act && act.type === 'leggrab' && has('leg_grab_spin')) { over = 'leg_grab_spin'; overW = 1; drive('leg_grab_spin', act.t); } // rival: seize the leg, giant swing, fling
       else if (this.legGrabbedBy && has('leg_grabbed_hang')) { over = 'leg_grabbed_hang'; overW = 1; }
       else if (this.state === 'ground' && this.landT > 0 && has('land_boom')) { over = 'land_boom'; overW = 1; drive('land_boom', (1 - this.landT / (this.landDur || 0.4)) * acts.land_boom.getClip().duration); } // superhero landing
@@ -1012,7 +1034,6 @@ export class Hero {
     // bone and they compound every frame -> spinning hands / twisting arms. Restore the clip pose for bones the mixer skipped.
     const BQ = A.boneBase || (A.boneBase = A.bones.map(b => ({ b, base: b.quaternion.clone(), last: new THREE.Quaternion(NaN, NaN, NaN, NaN) })));
     if (!Hero.debugOld) for (const e of BQ) { if (e.b.quaternion.equals(e.last)) e.b.quaternion.copy(e.base); else e.base.copy(e.b.quaternion); } // Hero.debugOld: tests reproduce the old bugs
-    if (A.rag) this.ragdollJoints(dt, A.rag);
     this.tigerSprintArmPose(dt, rd, act);
     this.capeFlutter(dt, rd);
     if (A.beamAct && A.beamW > 0.01) this.trackHead(A.beamW * (act?.beam && act.t < A.beamLoop[0] ? 0.2 : 1)); // light tracking during the wind-up so the head can rear back
@@ -1020,6 +1041,9 @@ export class Hero {
     this.chokePose(dt);
     this.stompPose(dt);
     this.tackledPose(dt);
+    this.tacklerPose(dt);
+    this.hitTrailPose(dt);
+    if (A.rag) this.ragdollJoints(dt, A.rag);
     if (this.def.lightning) this.boltPose(dt);
     // aim the striking arm at the target (pitch), compensating for whole-body lean
     if (!rd && act && !act.beam && (act.type === 'blast' || act.type === 'punch') && A.upperArmR) {
@@ -1031,10 +1055,11 @@ export class Hero {
       const qw = new THREE.Quaternion().setFromAxisAngle(_ax, -THREE.MathUtils.clamp(pitch, -1.3, 1.3) * k);
       bone.quaternion.premultiply(_q2.clone().invert().multiply(qw).multiply(_q2));
     }
-    if (!rd && this.lungeW > 0.01) this.supermanPose(this.lungeW);
+    if (!rd && this.smPunchW > 0.01) this.supermanPose(this.smPunchW, this.smStrike || 0);
+    else if (!rd && this.lungeW > 0.01 && (this.def.noFly || this.def.swat)) this.supermanPose(this.lungeW, 1);
     if (A.shoulder) this.shoulderLayer(A.shoulder);
     if (A.hand) this.handLayer(dt, rd, act, tgt, sum);
-    if (!rd && this.state === 'fly' && !(act && (act.type === 'punch' || act.type === 'tackle' || act.type === 'leggrab' || act.type === 'tornado' && act.punched)))
+    if (!rd && this.state === 'fly' && !(act && (act.type === 'punch' || act.type === 'tackle' || act.type === 'leggrab' || act.type === 'tornado')))
       this.applyFlyPoseHook();
     for (const e of BQ) e.last.copy(e.b.quaternion); // what we left in each bone (compared after the next mixer update)
     // LOD: swap to the decimated meshes (same skeleton) when the camera is far
@@ -1068,18 +1093,140 @@ export class Hero {
     }
     for (const e of A.tigerFlyArms) e.b.quaternion.slerp(e.q, this.tigerArmW);
   }
-  // Superman punch pose (world-space aims, so it works at any body pitch): punching fist driven forward along the aim,
-  // other arm swept back by the hip, legs together trailing behind, head up toward the target
-  supermanPose(w) {
-    const B = this.anim.B, a = _c1.copy(this.aim).normalize(); this.rig.root.updateMatrixWorld(true);
+  // Superman punch (Ben t367u): procedural wind-up -> strike, all fliers except Black Feud and SWAT.
+  // Wind-up (flying in): ~50 deg forward lean, left arm straight at the target, right fist cocked high behind the shoulder,
+  // left knee driven forward, right leg stretched back. Strike: right arm snaps straight out, left arm pulls back to the hip,
+  // legs scissor (right knee forward, left leg back). strike = 0 wind-up, 1 full extension.
+  supermanPunchStep(dt) {
+    const act = this.action;
+    const eligible = !this.def.noFly && !this.def.swat && !this.ragdoll && !this.ko && !this.grabbedBy && !this.flip;
+    const punching = eligible && !!act && act.type === 'punch';
+    const S = this.smPunch || (this.smPunch = { w: 0, strike: 0, hold: 0, act: null, struck: false, burst: false });
+    if (punching) {
+      if (S.act !== act) { S.act = act; S.strike = 0; S.hold = 0; S.struck = false; S.burst = false; }
+      const tele = !!act.pending || act.telegraph > 0;
+      let wantStrike = false;
+      if (!tele) {
+        if (act.dash) {
+          wantStrike = act.dash.left < 13; // hold the Superman wind-up through the approach, snap in the last few metres
+        } else {
+          const pt = act.swingT !== undefined && this.isPlayer !== true ? act.swingT : act.t;
+          wantStrike = !!act.done || !!act.dashed || pt >= 0.08;
+        }
+      }
+      if (wantStrike) S.struck = true;
+      const tgtS = S.struck ? 1 : 0;
+      S.strike += (tgtS - S.strike) * Math.min(1, dt * (tgtS ? 22 : 10));
+      S.hold = 0.28;
+      S.w += (1 - S.w) * Math.min(1, dt * 28);
+    } else {
+      S.hold = Math.max(0, (S.hold || 0) - dt);
+      const fade = S.hold > 0 && eligible && S.struck ? 0 : 1;
+      if (fade) S.w = Math.max(0, S.w - dt * 7);
+      if (S.w < 0.001) { S.w = 0; S.strike = 0; S.struck = false; S.act = null; }
+    }
+    this.smPunchW = S.w;
+    this.smStrike = S.strike;
+  }
+  supermanPose(w, strike = 0) {
+    const B = this.anim.B; if (!B) return;
+    const a = _c1.copy(this.aim); if (a.lengthSq() < 1e-6) a.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)); a.normalize();
+    this.rig.root.updateMatrixWorld(true);
     const Rt = _cr.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)), U = _cu.set(0, 1, 0);
-    const back = _c2.copy(a).multiplyScalar(-1);
-    this.aimBone(B('upper_arm.R'), _c3.copy(a).addScaledVector(U, 0.08), w); this.aimBone(B('forearm.R'), a, w); this.aimBone(B('hand.R'), a, w);
-    const arm = _c3.copy(back).multiplyScalar(0.8).addScaledVector(Rt, -0.35).addScaledVector(U, -0.25);
-    this.aimBone(B('upper_arm.L'), arm, w); this.aimBone(B('forearm.L'), arm, w);
-    for (const [sd, k] of [['L', -1], ['R', 1]]) {
-      const leg = _c3.copy(back).addScaledVector(Rt, 0.04 * k).addScaledVector(U, -0.12);
-      this.aimBone(B('thigh.' + sd), leg, w); this.aimBone(B('shin.' + sd), _c4.copy(back).addScaledVector(U, -0.05 + (k < 0 ? 0.12 : 0)), w);
+    const S = strike * strike * (3 - 2 * strike);
+    const mix = (out, ax, ay, az, bx, by, bz) => {
+      out.set(0, 0, 0).addScaledVector(a, ax * (1 - S) + bx * S).addScaledVector(U, ay * (1 - S) + by * S).addScaledVector(Rt, az * (1 - S) + bz * S);
+      if (out.lengthSq() < 1e-8) out.copy(a);
+      return out;
+    };
+    // torso twist: right shoulder loaded back in the wind-up, then driven through on the strike
+    const tw = (0.42 * (1 - S) - 0.38 * S) * w;
+    for (const [n, k] of [['spine', 0.45], ['chest', 0.35], ['upper_chest', 0.25]]) {
+      const b = B(n); if (!b) continue;
+      b.quaternion.multiply(_cd.setFromAxisAngle(_cv.set(0, 1, 0), tw * k));
+    }
+    B('spine')?.updateMatrixWorld(true);
+    // lead arm L: straight forward at the target -> pulled back to the left hip
+    this.aimBone(B('upper_arm.L'), mix(_c3, 1.0, -0.02, -0.04, -0.35, -0.75, -0.3), w);
+    this.aimBone(B('forearm.L'), mix(_c3, 1.0, -0.04, -0.02, -0.7, -0.35, -0.18), w);
+    this.aimBone(B('hand.L'), mix(_c3, 1.0, -0.02, 0, -0.75, -0.25, -0.12), w * 0.9);
+    // striking arm R: cocked back and high behind the shoulder -> full extension along the aim
+    this.aimBone(B('upper_arm.R'), mix(_c3, -0.85, 0.55, 0.28, 1.0, 0.02, 0.02), w);
+    this.aimBone(B('forearm.R'), mix(_c3, -0.35, 0.92, 0.08, 1.0, 0.0, 0), w);
+    this.aimBone(B('hand.R'), mix(_c3, 0.05, 0.9, 0.05, 1.0, 0, 0), w * 0.9);
+    // legs scissor: wind-up left knee forward / right leg back; strike right knee forward / left leg back
+    this.aimBone(B('thigh.L'), mix(_c3, 0.82, -0.42, -0.08, -0.88, -0.38, -0.06), w);
+    this.aimBone(B('shin.L'), mix(_c3, -0.22, -0.96, -0.04, -0.96, -0.18, -0.04), w);
+    this.aimBone(B('foot.L'), mix(_c3, -0.35, -0.9, 0, -0.95, -0.2, 0), w * 0.75);
+    this.aimBone(B('thigh.R'), mix(_c3, -0.86, -0.4, 0.08, 0.84, -0.4, 0.08), w);
+    this.aimBone(B('shin.R'), mix(_c3, -0.96, -0.16, 0.04, -0.2, -0.96, 0.04), w);
+    this.aimBone(B('foot.R'), mix(_c3, -0.95, -0.18, 0, -0.32, -0.9, 0), w * 0.75);
+    // head stays on the target along the punch line (tip the face up out of the forward lean)
+    this.aimBone(B('neck'), _c2.copy(U).addScaledVector(a, 0.35), w * 0.75);
+    this.aimBone(B('head'), _c2.copy(U).addScaledVector(a, 0.55), w * 0.7);
+  }
+  // Temper Tiger: striking right fist consumed in a blazing fireball through the Superman-punch wind-up and strike (Ben t370u).
+  // Adapted from the held air-punch fire fist (8866431): additive core + outer shell + light flame particles, no post-processing.
+  tigerPunchFire(dt) {
+    if (this.def.style !== 'fire' || this.def.swat) return;
+    const w = this.smPunchW || 0, S = this.smStrike || 0;
+    const M = this.punchBall;
+    this.punchBurst = Math.max(0, (this.punchBurst || 0) - dt * 2.4);
+    if (w < 0.02 || this.visibleFlag === false) {
+      if (M) { M.core.visible = false; M.outer.visible = false; if (M.halo) M.halo.visible = false; }
+      return;
+    }
+    if (!this.punchBall) {
+      const g = new THREE.SphereGeometry(1, 16, 12);
+      const mk = (col, op) => {
+        const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: op, depthWrite: false, blending: THREE.AdditiveBlending, fog: false }));
+        m.frustumCulled = false; m.castShadow = false; m.visible = false; m.renderOrder = 5; this.scene.add(m); return m;
+      };
+      this.punchBall = {
+        core: mk(new THREE.Color(4.6, 2.2, 0.45), 0.95),
+        outer: mk(new THREE.Color(2.8, 0.62, 0.06), 0.78),
+        halo: mk(new THREE.Color(1.8, 0.28, 0.03), 0.28),
+        c0: new THREE.Color(5.4, 3.2, 0.9), c1: new THREE.Color(3.1, 0.38, 0.04)
+      };
+    }
+    const ball = this.punchBall;
+    const hand = this.anim?.hand?.sides?.R;
+    const src = hand ? hand.jet : this.anim?.B?.('hand.R');
+    if (!src) return;
+    src.getWorldPosition(_c1);
+    const fl = 0.9 + 0.1 * Math.sin(this.t * 37) + 0.05 * Math.sin(this.t * 53);
+    const burst = this.punchBurst || 0;
+    // Big enough that the fist sits inside the fireball (held radius 0.22 read as a small lick).
+    const r = 0.36 * w * fl * (1 + 0.22 * S) * (1 + 0.28 * burst);
+    ball.core.visible = ball.outer.visible = ball.halo.visible = true;
+    ball.core.position.copy(_c1); ball.outer.position.copy(_c1); ball.halo.position.copy(_c1);
+    ball.core.scale.setScalar(r * 0.48); ball.outer.scale.setScalar(r); ball.halo.scale.setScalar(r * 1.22);
+    ball.core.material.opacity = 0.98 * w; ball.outer.material.opacity = 0.84 * w; ball.halo.material.opacity = 0.26 * w;
+    ball.outer.rotation.set(this.t * 3.2, this.t * 5.1, this.t * 1.4);
+    ball.halo.rotation.set(-this.t * 2.1, this.t * 3.6, 0);
+    const low = this.qualityName === 'Low' ? 0.5 : 1;
+    this._pbAcc = (this._pbAcc || 0) + dt * 220 * w * low; // still a couple of sprites a frame on Low
+    const n = Math.floor(this._pbAcc); this._pbAcc -= n;
+    for (let i = 0; i < n; i++) {
+      const spread = 0.35 + r * 0.55;
+      _c2.set((Math.random() - 0.5) * spread * 2, 1.6 + Math.random() * 3.4, (Math.random() - 0.5) * spread * 2).addScaledVector(this.vel, 0.35);
+      _c3.copy(_c1).add(_c4.set((Math.random() - 0.5) * r * 0.7, (Math.random() - 0.35) * r * 0.6, (Math.random() - 0.5) * r * 0.7));
+      this.fx.fire.emit(_c3, _c2, 0.2 + Math.random() * 0.22, ball.c0, ball.c1);
+    }
+  }
+  // Impact burst for Temper Tiger's fireball fist. Called from the punch hit so it lands on contact.
+  tigerPunchImpact(pos, dir) {
+    if (this.def.style !== 'fire' || this.def.swat) return;
+    this.punchBurst = 1;
+    const p = pos || this.pos;
+    if (this.fx.fireExplosionMini) this.fx.fireExplosionMini(p, dir || this.aim, 0.26);
+    else {
+      this.fx.flash?.(p, 0xff7020, 120, 0.32);
+      const c0 = this.punchBall?.c0 || new THREE.Color(5, 3, 0.9), c1 = this.punchBall?.c1 || new THREE.Color(3, 0.35, 0.04);
+      for (let i = 0; i < 48; i++) {
+        _c2.set((Math.random() - 0.5) * 14, (Math.random() - 0.2) * 12, (Math.random() - 0.5) * 14);
+        this.fx.fire.emit(p, _c2, 0.24 + Math.random() * 0.22, c0, c1);
+      }
     }
   }
   // shoulder layer (after the clips, choke and arm aims, before the fingers). (a) optional clavicle lift: the shoulder bone
@@ -1118,7 +1265,7 @@ export class Hero {
   // Centurion: flat knife hands in cruise / fast flight, relaxed when hovering or standing, fists for strikes and grabs.
   handLayer(dt, rd, act, tgt, sum) {
     const H = this.anim.hand, fire = this.def.style === 'fire', P = HAND_POSES, W = H.w;
-    const strike = act && !act.beam && (act.type === 'punch' || act.type === 'tackle' || act.type === 'counter' || act.type === 'blast');
+    const strike = act && !act.beam && (act.type === 'punch' || act.type === 'tackle' || act.type === 'counter' || act.type === 'blast' || (act.type === 'tornado' && act.uppercut));
     const fast = this.anim.w.fly_fast + (this.anim.w.fly_boost || 0) + (this.def.flyClip ? this.anim.w[this.def.flyClip] || 0 : 0); // remapped cruise clip counts as fast flight
     let want;
     if (rd || this.ko) want = 'relaxed';
@@ -1167,11 +1314,13 @@ export class Hero {
     }
   }
   ragdollJoints(dt, R) {
-    const rd = this.ragdoll, root = this.rig.root;
-    const clothOnly = !rd && this.action?.type === 'tackle' && !!this.action.mode && this.action.mode !== 'drive';
-    const target = rd ? (rd.getUp > 0 ? Math.pow(1 - Math.min(1, rd.getUp), 2) : 1) : clothOnly ? 1 : 0;
-    R.w += (target - R.w) * Math.min(1, dt * (rd ? 12 : 6));
-    if (!rd && R.w < 0.01) { if (R.active) { for (const j of R.joints) { j.th.set(0, 0, 0); j.w.set(0, 0, 0); if (j.rest) j.bone.quaternion.copy(j.rest); } R.active = false; } return; }
+    const rd = this.ragdoll, root = this.rig.root, hr = this.hitReact;
+    const hitActive = !rd && ((hr && hr.w > 0.01) || (this.tackledW || 0) > 0.05);
+    const clothOnly = !rd && !hitActive && this.action?.type === 'tackle' && !!this.action.mode && this.action.mode !== 'drive';
+    const hitTarget = hitActive ? Math.max(hr ? hr.w : 0, (this.tackledW || 0) * 0.7) : 0;
+    const target = rd ? (rd.getUp > 0 ? Math.pow(1 - Math.min(1, rd.getUp), 2) : 1) : clothOnly ? 1 : hitTarget;
+    R.w += (target - R.w) * Math.min(1, dt * (rd || hitActive ? 16 : 7));
+    if (!rd && !hitActive && R.w < 0.01) { if (R.active) { for (const j of R.joints) { j.th.set(0, 0, 0); j.w.set(0, 0, 0); if (j.rest) j.bone.quaternion.copy(j.rest); } R.active = false; } return; }
     if (!R.active) { R.active = true; R.prevVel.copy(this.vel); R.prevW.set(0, 0, 0); for (const j of R.joints) { j.th.set(0, 0, 0); j.w.set(0, 0, 0); } }
     root.updateMatrixWorld(true);
     // body motion in world space: linear acceleration, spin and spin-up (all felt by the limbs as inertial forces)
@@ -1182,11 +1331,18 @@ export class Hero {
     const wB = _rw.copy(rd ? rd.av : _rt.set(0, 0, 0)).applyQuaternion(_rq);
     const dW = _rdw.copy(wB).sub(R.prevW).divideScalar(h); R.prevW.copy(wB); if (dW.length() > 400) dW.setLength(400);
     const resting = rd && rd.rest > 0.1, floorY = rd?.floor ?? this.pos.y;
+    const spd = this.vel.length();
+    const trailFlow = (rd && rd.rest <= 0 && rd.getUp <= 0) || hitActive ? Math.min(1, spd / 26 + (hr ? hr.w * 0.45 : 0)) : 0;
+    const seed = hr ? hr.seed : 0;
+    if (hr && hr.control && !rd && hr.w <= 0.01 && !hr.active) hr.control = false;
+    const controlled = !!hr && hr.control && !lockedHitReact(this);
     R.hips.getWorldPosition(_rhip);
     const n = dt > 1 / 45 ? 2 : 1, sdt = dt / n;
-    const yawF = _rhip.clone(); yawF.set(Math.sin(this.yaw), 0, Math.cos(this.yaw));
-    for (const j of R.joints) {
+    const yawF = _rf1.set(Math.sin(this.yaw), 0, Math.cos(this.yaw));
+    for (let ji = 0; ji < R.joints.length; ji++) {
+      const j = R.joints[ji];
       if (clothOnly && !j.cloth) { if (j.th.lengthSq() > 0) { j.th.multiplyScalar(Math.exp(-dt * 8)); const a = j.th.length() * R.w; if (a > 1e-4) j.bone.quaternion.multiply(_rq.setFromAxisAngle(_rt.copy(j.th).normalize(), a)); } continue; }
+      if (hitActive && j.cloth) continue; // capeFlutter owns cloth during non-ragdoll hitReact
       if (j.rest) j.bone.quaternion.copy(j.rest); // un-animated (cloth) bones: start from their bind pose
       j.bone.getWorldQuaternion(_rq); _rqi.copy(_rq).invert();
       const d = _rd.set(0, 1, 0).applyQuaternion(_rq);
@@ -1194,7 +1350,17 @@ export class Hero {
       const r = _rr.copy(_rp).sub(_rhip).addScaledVector(d, j.len * 0.5);
       // effective acceleration at the limb's centre (inertial frame of the tumbling body)
       const g = _rg.set(0, -32, 0).sub(acc);
-      _rt.crossVectors(wB, r); g.sub(_rt.crossVectors(wB, _rt.clone())); g.sub(_rt.crossVectors(dW, r));
+      _rf2.crossVectors(wB, r); g.sub(_rf3.crossVectors(wB, _rf2)); g.sub(_rf3.crossVectors(dW, r));
+      // airflow drag & loose cross-axis flutter during hit-trail / ragdoll flight (keeps forearms, shins & head whipping loosely)
+      if (!j.cloth && trailFlow > 0.05) {
+        const drag = (j.name.startsWith('forearm') || j.name.startsWith('shin') ? 1.15 : j.name === 'head' || j.name === 'neck' ? 0.65 : 0.75) * trailFlow;
+        g.addScaledVector(this.vel, -0.85 * drag);
+        const ph = this.t * (11.5 + (ji % 5) * 2.1) + seed + ji * 1.37;
+        const flAmp = (6 + Math.min(22, spd * 0.42)) * drag;
+        g.x += Math.sin(ph) * flAmp;
+        g.y += Math.cos(ph * 1.17 + 0.8) * flAmp * 0.85;
+        g.z += Math.sin(ph * 0.89 + 2.1) * flAmp;
+      }
       if (j.cloth) g.addScaledVector(this.vel, -1.5).add(_rt.set(0, -10, 0)); // cloth also feels the air rushing past
       if (j.cloth && clothOnly) g.addScaledVector(yawF, -38 - 14 * Math.sin(this.t * 5.3 + j.len * 9)).add(_rt.set(Math.sin(this.t * 3.1) * 8, 10 + 6 * Math.sin(this.t * 4.7 + j.th.x), 0)); // dramatic billow while holding
       const alphaW = _rt.crossVectors(d, g).multiplyScalar(1.5 / j.len);
@@ -1202,15 +1368,21 @@ export class Hero {
       const tipY = _rp.y + d.y * j.len; let cdamp = 0;
       if (tipY < floorY + 0.06) { alphaW.add(_rg.crossVectors(d, _rp.set(0, (floorY + 0.06 - tipY) * 900, 0)).multiplyScalar(1 / j.len)); cdamp = 10; }
       const aL = alphaW.applyQuaternion(_rqi);
-      const c = j.c + cdamp + (resting ? 9 : 0), k = j.k * (resting ? 1.5 : 1);
+      const firm = controlled && j.hitLim;
+      const c = (firm ? j.hitC : j.c) + cdamp + (resting ? 9 : 0), k = (firm ? j.hitK : j.k) * (resting ? 1.5 : 1);
+      // Keep light hits from being thrown backward by the sudden change in velocity.
+      if (controlled && !rd && !j.cloth && (j.name === 'spine' || j.name === 'chest' || j.name === 'upper_chest' || j.name === 'neck' || j.name === 'head')) aL.multiplyScalar(0.15);
       for (let s = 0; s < n; s++) {
         j.w.x += (aL.x - k * j.th.x - c * j.w.x) * sdt; j.w.y += (aL.y - k * j.th.y - c * j.w.y) * sdt; j.w.z += (aL.z - k * j.th.z - c * j.w.z) * sdt;
         if (j.w.length() > 30) j.w.setLength(30);
         j.th.addScaledVector(j.w, sdt);
-        const L = j.lim; // joint limits: inelastic stop with a little bounce
+        const L = firm ? j.hitLim : j.lim; // joint limits: inelastic stop with a little bounce
         if (j.th.x < L[0]) { j.th.x = L[0]; if (j.w.x < 0) j.w.x *= -0.15; } else if (j.th.x > L[1]) { j.th.x = L[1]; if (j.w.x > 0) j.w.x *= -0.15; }
         if (j.th.y < L[2]) { j.th.y = L[2]; if (j.w.y < 0) j.w.y *= -0.15; } else if (j.th.y > L[3]) { j.th.y = L[3]; if (j.w.y > 0) j.w.y *= -0.15; }
         if (j.th.z < L[4]) { j.th.z = L[4]; if (j.w.z < 0) j.w.z *= -0.15; } else if (j.th.z > L[5]) { j.th.z = L[5]; if (j.w.z > 0) j.w.z *= -0.15; }
+      }
+      if (controlled && !rd && !j.cloth && (j.name === 'spine' || j.name === 'chest' || j.name === 'upper_chest' || j.name === 'neck' || j.name === 'head') && j.th.lengthSq() > 0.10 * 0.10) {
+        j.th.setLength(0.10); j.w.multiplyScalar(0.5);
       }
       const ang = j.th.length() * R.w;
       if (ang > 1e-5) j.bone.quaternion.multiply(_rq.setFromAxisAngle(_rt.copy(j.th).divideScalar(j.th.length()), ang));
@@ -1335,10 +1507,160 @@ export class Hero {
     }
     this.aimBone(B('neck'), _c2.copy(U).addScaledVector(Fv, -0.35), w * 0.8); // head forced back
   }
-  // ---- tackled victim (Ben t355u): being driven / rammed backwards, the arms and legs trail forward toward the attacker ----
-  // Applies while a flying attacker carries this fighter in the drive / ram (not the choke hold, not Black Feud's neck carry,
-  // not the stomp). World-space aims, so it reads the same whatever the victim's flight pitch. Blends in on contact and
-  // eases back out as soon as the carry ends (release, cancel, slam, ragdoll, KO), so nothing stays stuck in the pose.
+  // ---- universal hit-reaction impulse (Ben t364u/t365u/t366u) ----
+  // Triggered whenever a character is punched, countered, blasted, or hit in any way.
+  // Sets up the crunched C-curve + forward-trailing pose blend and injects an asymmetric double-pendulum
+  // angular-velocity impulse into the skeleton's ragdoll springs (zero per-frame allocations).
+  triggerHitReact(dir, intensity = 0.85, isRagdoll = false) {
+    if (this.finishedBy || this.grabbedBy || this.legGrabbedBy || this.slammedBy) return;
+    const hr = this.hitReact;
+    let dx = dir ? dir.x : -Math.sin(this.yaw);
+    let dy = dir ? dir.y : 0;
+    let dz = dir ? dir.z : -Math.cos(this.yaw);
+    const len = Math.hypot(dx, dy, dz);
+    if (len > 1e-4) { dx /= len; dy /= len; dz /= len; }
+    else { dx = -Math.sin(this.yaw); dy = 0; dz = -Math.cos(this.yaw); }
+    const peak = THREE.MathUtils.clamp(intensity, 0.38, 1.0);
+    hr.active = true;
+    hr.t = 0;
+    hr.peak = Math.max(hr.peak * 0.4, peak);
+    hr.dur = isRagdoll ? (0.68 + 0.32 * peak) : (0.38 + 0.18 * peak);
+    hr.dx = dx; hr.dy = dy; hr.dz = dz;
+    hr.rag = !!isRagdoll;
+    hr.control = true;
+    hr.seed = (hr.seed + 2.39996) % 6.283185;
+    hr.w = Math.max(hr.w, peak * 0.55); // immediate snap on the impact frame
+
+    // inject asymmetric velocity-driven ragdoll spring whip into limbs, torso & head
+    const R = this.anim?.rag;
+    if (R) {
+      if (!R.active) {
+        R.active = true; R.prevVel.copy(this.vel); R.prevW.set(0, 0, 0);
+        for (let i = 0; i < R.joints.length; i++) { R.joints[i].th.set(0, 0, 0); R.joints[i].w.set(0, 0, 0); }
+      }
+      R.w = Math.max(R.w, 0.72 * peak);
+      const s = hr.seed, sn = Math.sin(s), cs = Math.cos(s), imp = (8 + 14 * peak);
+      for (let i = 0; i < R.joints.length; i++) {
+        const j = R.joints[i], nm = j.name;
+        if (j.cloth) continue;
+        if (nm === 'spine' || nm === 'chest' || nm === 'upper_chest') {
+          j.w.x += imp * 0.42; j.w.y += sn * imp * 0.25; j.w.z += cs * imp * 0.2;
+        } else if (nm === 'neck' || nm === 'head') {
+          j.w.x += imp * 0.65; j.w.y += cs * imp * 0.45; j.w.z += sn * imp * 0.38;
+        } else if (nm === 'upper_arm.L') {
+          j.w.x += imp * (0.75 + 0.35 * sn); j.w.y += imp * 0.3 * cs; j.w.z -= imp * (0.55 + 0.3 * cs);
+        } else if (nm === 'upper_arm.R') {
+          j.w.x += imp * (0.75 - 0.35 * sn); j.w.y -= imp * 0.3 * cs; j.w.z += imp * (0.55 - 0.3 * cs);
+        } else if (nm === 'forearm.L') {
+          // double-pendulum lag: opposite initial whip so forearm lags behind upper arm then snaps forward
+          j.w.x -= imp * (0.95 + 0.35 * cs); j.w.z -= imp * (0.4 + 0.25 * sn);
+        } else if (nm === 'forearm.R') {
+          j.w.x -= imp * (0.95 - 0.35 * cs); j.w.z += imp * (0.4 - 0.25 * sn);
+        } else if (nm === 'thigh.L') {
+          j.w.x += imp * (0.65 + 0.3 * cs); j.w.z -= imp * (0.28 + 0.2 * sn);
+        } else if (nm === 'thigh.R') {
+          j.w.x += imp * (0.65 - 0.3 * cs); j.w.z += imp * (0.28 - 0.2 * sn);
+        } else if (nm === 'shin.L') {
+          j.w.x -= imp * (0.85 + 0.3 * sn); j.w.z -= imp * 0.18 * cs;
+        } else if (nm === 'shin.R') {
+          j.w.x -= imp * (0.85 - 0.3 * sn); j.w.z += imp * 0.18 * cs;
+        }
+      }
+    }
+  }
+  // Shared crunched C-curve + forward-bowed head + forward-trailing limbs equilibrium pose
+  // F = direction toward impact/attacker (opposite to backward propulsion), U = torso plane up, Rt = F x U
+  applyCrunchedTrailPose(B, F, U, Rt, e, seed = 0, loose = true) {
+    const t = this.t;
+    const fl = Math.sin(t * 9.2 + seed) * 0.08, fl2 = Math.sin(t * 7.8 + seed + 2.1) * 0.08;
+    if (loose && !this.ragdoll && this.hitReact?.w > 0) {
+      // Light recoil: hold a forward C-curve while the rest of the reaction recovers.
+      const l = Math.min(1, e * 1.6), le = l * l * (3 - 2 * l), lh = this.hitReact;
+      const fade = lh.active ? 1 : Math.min(1, lh.w / 0.25);
+      const tW = Math.max(e, le * fade);
+      this.aimBone(B('spine'), _c2.copy(U).multiplyScalar(0.98).addScaledVector(F, 0.16), tW * 0.9);
+      this.aimBone(B('chest'), _c2.copy(U).multiplyScalar(0.84).addScaledVector(F, 0.54), tW * 0.94);
+      this.aimBone(B('upper_chest'), _c2.copy(U).multiplyScalar(0.72).addScaledVector(F, 0.69), tW * 0.95);
+      this.aimBone(B('neck'), _c2.copy(U).multiplyScalar(0.70).addScaledVector(F, 0.71), tW * 0.92);
+      this.aimBone(B('head'), _c2.copy(U).multiplyScalar(0.64).addScaledVector(F, 0.77), tW * 0.92);
+    } else {
+    // Deep folded C-curve around the impact point: open enough to read cleanly (not a tight fetal ball),
+    // with chest/upper_chest crunched forward around the hit and head bowed forward trailing with the limbs (Ben t366u)
+    this.aimBone(B('spine'), _c2.copy(U).multiplyScalar(0.97).addScaledVector(F, 0.16), e * 0.76);
+    this.aimBone(B('chest'), _c2.copy(U).multiplyScalar(0.78).addScaledVector(F, 0.62), e * 0.84);
+    this.aimBone(B('upper_chest'), _c2.copy(U).multiplyScalar(0.64).addScaledVector(F, 0.77), e * 0.86);
+    // Forward-bowed head (Ben t366u): bowed slightly forward toward F, trailing with the arms & legs rather than tipped back
+    this.aimBone(B('neck'), _c2.copy(U).multiplyScalar(0.66).addScaledVector(F, 0.75).addScaledVector(Rt, fl * 0.45), e * (loose ? 0.76 : 0.85));
+    this.aimBone(B('head'), _c2.copy(U).multiplyScalar(0.56).addScaledVector(F, 0.83).addScaledVector(Rt, fl2 * 0.55), e * (loose ? 0.74 : 0.85));
+    }
+    // Arms & legs extended clearly forward into the rush of air (forearms & shins weighted looser so ragdoll springs whip them freely)
+    const asym = Math.sin(seed) * 0.16;
+    const armW = loose ? e * 0.94 : e, foreW = loose ? e * 0.91 : e, legW = loose ? e * 0.93 : e, shinW = loose ? e * 0.91 : e;
+    for (const [side, k] of [['L', -1], ['R', 1]]) {
+      const so = _c4.copy(Rt).multiplyScalar(k), f = k < 0 ? fl : fl2, a = k < 0 ? asym : -asym;
+      this.aimBone(B('upper_arm.' + side), _c1.copy(F).multiplyScalar(0.92).addScaledVector(so, 0.44 + a * 0.35).addScaledVector(U, 0.18 + f + a * 0.38), armW);
+      this.aimBone(B('forearm.' + side), _c1.copy(F).multiplyScalar(0.97).addScaledVector(so, 0.38 + a * 0.30).addScaledVector(U, 0.12 + f * 0.85 + a * 0.30), foreW);
+      this.aimBone(B('hand.' + side), _c1.copy(F).multiplyScalar(0.99).addScaledVector(so, 0.22), foreW * 0.82);
+      this.aimBone(B('thigh.' + side), _c1.copy(F).multiplyScalar(0.80).addScaledVector(U, -0.58 + f + a * 0.4).addScaledVector(so, 0.20 + a * 0.2), legW);
+      this.aimBone(B('shin.' + side), _c1.copy(F).multiplyScalar(0.83).addScaledVector(U, -0.54 + f * 0.85 + a * 0.35).addScaledVector(so, 0.16), shinW);
+      this.aimBone(B('foot.' + side), _c1.copy(F).multiplyScalar(0.84).addScaledVector(U, -0.54), shinW * 0.8);
+    }
+  }
+  // ---- universal hit-reaction trail pose (blends with ragdollJoints on top!) ----
+  hitTrailPose(dt) {
+    const A = this.anim, hr = this.hitReact;
+    if (!A || !A.B || !hr) return;
+    const rd = this.ragdoll;
+    const locked = !!this.grabbedBy || !!this.legGrabbedBy || !!this.slammedBy || !!this.finishedBy;
+    let targetW = 0;
+    if (!locked && hr.active) {
+      hr.t += dt;
+      if (rd) {
+        // Active during the airborne rocket-backwards phase; smoothly fades out after bouncing/slowing or when getting up
+        const spd = this.vel.length();
+        const airborne = rd.rest <= 0 && rd.getUp <= 0;
+        const speedK = THREE.MathUtils.clamp((spd - 4) / 20, 0, 1);
+        const bounceFade = rd.bounces > 0 ? Math.max(0, 1 - rd.bounces * 0.55) : 1;
+        const timeFade = hr.t < hr.dur ? 1 : Math.max(0, 1 - (hr.t - hr.dur) / 0.35);
+        targetW = airborne ? hr.peak * Math.max(speedK * 0.85, timeFade * 0.9) * bounceFade : 0;
+        if (targetW < 0.02 && hr.t > 0.25) hr.active = false;
+      } else {
+        // Non-ragdoll hit (ray, fire, beam push, light hit): crisp recoil C-crunch + whip, then smooth recovery
+        const u = hr.t / Math.max(hr.dur, 0.15);
+        if (u < 1) targetW = hr.peak * (1 - u * u * 0.85);
+        else { targetW = 0; hr.active = false; }
+      }
+    } else if (locked) {
+      hr.active = false;
+    }
+    const rate = targetW > hr.w ? 24 : 7.5;
+    hr.w += (targetW - hr.w) * Math.min(1, dt * rate);
+    if (hr.w < 0.008) { hr.w = 0; return; }
+    if ((this.tackledW || 0) > 0.5) return; // tackledPose owns the frame while actively carried
+    const e = hr.w * hr.w * (3 - 2 * hr.w);
+    this.rig.root.updateMatrixWorld(true);
+    // F = forward toward impact (opposite to knockback/flight velocity)
+    const spd = this.vel.length();
+    const F = _cf.set(-hr.dx, -hr.dy * 0.45, -hr.dz);
+    if (rd && spd > 6) {
+      _c1.copy(this.vel).multiplyScalar(-1 / spd);
+      _c1.y *= 0.45;
+      if (_c1.lengthSq() > 1e-4) F.lerp(_c1.normalize(), 0.55);
+    }
+    if (F.lengthSq() < 1e-4) F.set(Math.sin(this.yaw), 0, Math.cos(this.yaw));
+    F.normalize();
+    // Derive U from the body's own world up orthogonalized against F so the C-curve never fights pelvis orientation
+    this.rig.body.getWorldQuaternion(_rq);
+    const U = _cu.set(0, 1, 0);
+    if (rd) U.applyQuaternion(_rq);
+    U.addScaledVector(F, -U.dot(F));
+    if (U.lengthSq() < 0.05) U.set(0, 1, 0).addScaledVector(F, -F.y);
+    if (U.lengthSq() < 1e-4) U.set(0, 1, 0);
+    U.normalize();
+    const Rt = _cr.crossVectors(F, U).normalize();
+    this.applyCrunchedTrailPose(A.B, F, U, Rt, e, hr.seed, true);
+  }
+  // ---- tackled victim (Ben t355u + t366u): being driven / rammed backwards, deep C-curve crunch with head, arms and legs trailing forward ----
   tackledPose(dt) {
     const A = this.anim; if (!A || !A.B) return;
     const g = this.grabbedBy, ga = g && g.action;
@@ -1348,24 +1670,53 @@ export class Hero {
     const w = this.tackledW; if (w <= 0) return;
     const e = w * w * (3 - 2 * w), B = A.B;
     this.rig.root.updateMatrixWorld(true);
-    // victim faces the attacker (yaw = attacker yaw + PI), so the victim's own forward points at the attacker
     const F = _cf.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)), Rt = _cr.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)), U = _cu.set(0, 1, 0);
-    const fl = Math.sin(this.t * 7) * 0.05, fl2 = Math.sin(this.t * 6 + 1.9) * 0.05; // slight flutter from the rush of air
-    for (const [side, k] of [['L', -1], ['R', 1]]) {
-      const so = _c4.copy(Rt).multiplyScalar(k), f = k < 0 ? fl : fl2;
-      // arms: thrown forward and out to the sides, past the attacker's shoulders
-      this.aimBone(B('upper_arm.' + side), _c1.copy(F).multiplyScalar(0.8).addScaledVector(so, 0.62).addScaledVector(U, 0.12 + f), e);
-      this.aimBone(B('forearm.' + side), _c1.copy(F).multiplyScalar(0.95).addScaledVector(so, 0.42).addScaledVector(U, 0.02 + f), e);
-      this.aimBone(B('hand.' + side), _c1.copy(F).multiplyScalar(1.0).addScaledVector(so, 0.3), e * 0.85);
-      // legs: flung forward and down, knees slightly bent, feet trailing a touch lower
-      this.aimBone(B('thigh.' + side), _c1.copy(F).multiplyScalar(0.78).addScaledVector(U, -0.62 + f).addScaledVector(so, 0.2), e);
-      this.aimBone(B('shin.' + side), _c1.copy(F).multiplyScalar(0.9).addScaledVector(U, -0.42 - f).addScaledVector(so, 0.12), e);
-      this.aimBone(B('foot.' + side), _c1.copy(F).multiplyScalar(0.8).addScaledVector(U, -0.6), e * 0.8);
+    this.applyCrunchedTrailPose(B, F, U, Rt, e, 0.7, false);
+  }
+  // ---- flying tackler arm wrap (Ben t358u): the attacker's arms come in closer and wrap round the victim's sides ----
+  // Only the flying drive / ram carry (not the hold, choke, leg grab, stomp, or Black Feud's grounded neck carry).
+  // The victim is placed by carryStep AFTER this pose runs, so at speed the victim's bones lag a frame behind; the chest
+  // target is therefore rebuilt from the attacker's own position, yaw and the carry spacing / height, and stored as an
+  // offset so the ease-out after release stays attached to the attacker.
+  tacklerPose(dt) {
+    const A = this.anim; if (!A || !A.B) return;
+    const act = this.action, V = this.grabbing;
+    const on = !this.ragdoll && !this.ko && !this.def.noFly && !!V && !V.ragdoll && !!act && act.type === 'tackle' && act.mode === 'drive'
+      && !this.legGrabbing && V.faceSlamPitch === undefined;
+    this.tacklerW = THREE.MathUtils.clamp((this.tacklerW || 0) + (on ? dt * 12 : -dt * 7), 0, 1);
+    const w = this.tacklerW; if (w <= 0) return;
+    const e = w * w * (3 - 2 * w), B = A.B;
+    this.rig.root.updateMatrixWorld(true);
+    const F = _cf.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)), Rt = _cr.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)), U = _cu.set(0, 1, 0);
+    const L = this._tacklerLast || (this._tacklerLast = { fwd: 0.95, up: 0.7, half: 0.2, depth: 0.2 });
+    if (on) {
+      const LIFT = { centurion: [-0.45, -0.7], nolan: [-0.45, -0.7], villainC: [-0.4, -0.75], villainA: [0.1, -0.3], villainB: [0.1, -0.3] };
+      const lt = LIFT[this.key] || [0.1, 0.1];
+      const lift = act.ram ? lt[1] : lt[0];
+      L.fwd = !act.ram && (this.key === 'tiger' || this.key === 'villainA' || this.key === 'villainB') ? 0.75 : 0.95;
+      const vh = (V.def && V.def.height) || 1.83;
+      L.up = lift + 1.16 * vh / 1.83; // victim chest above the victim's root ~1.16 m at 1.83 m tall
+      L.depth = THREE.MathUtils.clamp(0.19 * vh / 1.83, 0.16, 0.34);
+      let span = 0.45;
+      const sL = V.anim && V.anim.B && V.anim.B('upper_arm.L'), sR = V.anim && V.anim.B && V.anim.B('upper_arm.R');
+      if (sL && sR) span = sL.getWorldPosition(_c2).distanceTo(sR.getWorldPosition(_c3));
+      L.half = THREE.MathUtils.clamp(span * 0.40, 0.16, 0.36);
+      L.ram = !!act.ram;
     }
-    // torso: slight backward arch, head tipped back from the impact
-    const sp = B('spine'); if (sp) sp.quaternion.multiply(_cd.setFromAxisAngle(_cv.set(1, 0, 0), -0.16 * e));
-    this.aimBone(B('neck'), _c2.copy(U).addScaledVector(F, -0.3), e * 0.6);
-    this.aimBone(B('head'), _c2.copy(U).addScaledVector(F, -0.45), e * 0.6);
+    const drop = 0;
+    const chest = new THREE.Vector3().copy(this.pos).addScaledVector(F, L.fwd).addScaledVector(U, L.up);
+    for (const [side, k] of [['L', -1], ['R', 1]]) {
+      const ua = B('upper_arm.' + side), fa = B('forearm.' + side), ha = B('hand.' + side);
+      if (!ua || !fa) continue;
+      const so = _c4.copy(Rt).multiplyScalar(k);
+      // elbow: just outside the victim's side, at the ribs, near the victim's front surface
+      const elbow = _c2.copy(chest).addScaledVector(so, -L.half * 0.15).addScaledVector(F, -L.depth * 0.35).addScaledVector(U, -0.03 - drop);
+      this.aimBone(ua, _c1.copy(elbow).sub(ua.getWorldPosition(_c3)), e);
+      // forearm: wraps inward round the side toward the victim's back
+      const hand = _c3.copy(chest).addScaledVector(so, -L.half * 0.08).addScaledVector(F, L.depth * 0.9).addScaledVector(U, -0.07 - drop);
+      this.aimBone(fa, _c1.copy(hand).sub(fa.getWorldPosition(_c2)), e);
+      if (ha) this.aimBone(ha, _c1.copy(hand).sub(fa.getWorldPosition(_c2)), e * 0.85);
+    }
   }
   // ---- face slam = aerial stomp (Ben t300u) ----
   // attacker: upright, descending onto the victim with the right leg bent (knee raised, foot driving down) as if stepping on them,
@@ -1566,7 +1917,12 @@ export class Hero {
       }
     } else {
       if (this.state === 'air') {
-        this.vel.y -= GRAV * dt;
+        const fallSpd = Math.max(0, -this.vel.y);
+        const gEff = fallSpd > FALL_PHYSICS.boostStart
+          ? GRAV + (FALL_PHYSICS.gravMax - GRAV) * THREE.MathUtils.clamp((fallSpd - FALL_PHYSICS.boostStart) / 40, 0, 1)
+          : GRAV;
+        this.vel.y -= gEff * dt;
+        if (this.vel.y < -FALL_PHYSICS.maxSpeed) this.vel.y = -FALL_PHYSICS.maxSpeed;
         this.vel.x += wish.x * dt * 12; this.vel.z += wish.z * dt * 12; // slight air control
         if (inp.jump && this.fromJump) this.heldJump += dt; else this.fromJump = false;
         if (bf) { /* no flight: jump is just a jump */ }
@@ -1657,6 +2013,8 @@ export class Hero {
     if (this.wallRun) { /* facing set by the wall-run */ }
     else if (holding && act.mode === 'spin') this.yaw += act.spinRate * dt;
     else if (holding) this.yaw = lerpAng(this.yaw, cam.yawFacing, Math.min(1, dt * 6)); // aim the hold (and the throw / punch) with the camera
+    else if (!act && !this.ragdoll && this.hitReact?.active && !this.hitReact.rag && !lockedHitReact(this) && Math.hypot(this.hitReact.dx, this.hitReact.dz) > 0.1)
+      this.yaw = lerpAng(this.yaw, Math.atan2(-this.hitReact.dx, -this.hitReact.dz), Math.min(1, dt * 24)); // light hit: keep facing the impact while recoiling backwards
     else if (act && act.type !== 'tackle' && Math.hypot(this.aim.x, this.aim.z) > 0.1) this.yaw = lerpAng(this.yaw, Math.atan2(this.aim.x, this.aim.z), Math.min(1, dt * 18));
     else if (this.state === 'fly') { if (this.vel.length() > 3) this.yaw = lerpAng(this.yaw, Math.atan2(this.vel.x, this.vel.z), Math.min(1, dt * d.turn)); else this.yaw = lerpAng(this.yaw, cam.yawFacing, dt * 3); }
     else if (hs > 1) this.yaw = lerpAng(this.yaw, Math.atan2(this.vel.x, this.vel.z), Math.min(1, dt * 10));
@@ -1714,6 +2072,8 @@ export class Hero {
   startFly() { this.state = 'fly'; this.fromJump = false; if (this.def.style === 'fire') this.fireBurst(this.pos, 40, 10); }
   land() { // superhero 'boom' landing: plant on the spot (no slide / run-out steps), impact scaled by momentum
     const impact = Math.max(0, -this.vel.y), hs = Math.hypot(this.vel.x, this.vel.z), wasFly = this.state === 'fly'; this.state = 'ground';
+    const preMul = this.momentumMul || 1, preReentry = this.reentry || 0;
+    this.reentry = 0; this.momentumMul = 1; this.momentumHits = 0; this.fx?.clearReentry?.(this);
     const sp = Math.hypot(impact, hs * 0.5), mom = momentumSpeed(sp, this.def.mass);
     this.landSquash = Math.max(0.72, 1 - Math.min(0.28, impact / 90)); this.leapStretch = 1;
     this.sprintT = 0; this.charge = 0;
@@ -1728,6 +2088,7 @@ export class Hero {
     if (mom > 14) this.fx.shockwave(g, this.def.style === 'fire' ? 0xff7020 : 0xe8e2d0, Math.min(46, 4 + mom * 0.32)); // impact ring
     const pw = this.fx.crash(g, V(0, 1, 0), mom, 'ground'); // dust + debris + crater, all scaled continuously
     if (pw) Hero.onCrash?.(g, this.fx.crashShake(pw));
+    if (!wasFly && impact > 100) Hero.onHardFall?.(this, impact, preMul, preReentry);
   }
   fireBurst(p, n, s) {
     const v = V(), c0 = new THREE.Color(5, 3, 0.9), c1 = new THREE.Color(3, 0.35, 0.04);
@@ -1792,19 +2153,34 @@ export class Hero {
       const hold = act && act.type === 'tackle' && act.mode && act.mode !== 'drive', grabbed = !!this.grabbedBy && this.grabbedBy.action?.mode && (this.grabbedBy.action.mode !== 'drive' || !!this.grabbedBy.def.noFly);
       this.upright += (((act && (act.type !== 'tackle' || hold)) || grabbed || this.flip ? 1 : 0) - this.upright) * Math.min(1, dt * 10);
       const tackleLean = act && act.type === 'tackle' && !hold ? (this.state === 'fly' ? 0.25 : this.def.noFly ? 0.12 : 0.6) : 0;
-      r.body.rotation.x = fb * (fire ? Math.max(0.05, flyPitch - climb * 0.35) : flyPitch - climb * 0.7) * (1 - 0.75 * this.upright) + chargeLean + runLean + tackleLean;
+      r.body.rotation.x = fb * (fire ? Math.max(0.05, flyPitch - climb * 0.35) : flyPitch - climb * 0.7) * (1 - (act && act.type === 'tornado' ? 1.0 : 0.75) * this.upright) + chargeLean + runLean + tackleLean;
       r.body.rotation.z = this.bank * (1 - this.upright);
       if (this.dangleW > 0) r.body.rotation.x = r.body.rotation.x * (1 - this.dangleW) - 0.12 * this.dangleW; // dangling: slight lean back from the throat
+      if (this.hitReact?.w > 0 && !this.grabbedBy && !this.slammedBy && !this.legGrabbedBy && !this.finishedBy) {
+        const hw = this.hitReact.w;
+        if (!this.hitReact.rag) {
+          const b = Math.min(1, hw * 1.5), q = b * b * (3 - 2 * b);
+          r.body.rotation.x += (-0.26 - r.body.rotation.x) * q;
+          r.body.rotation.z *= 1 - q;
+        } else r.body.rotation.x = r.body.rotation.x * (1 - hw * 0.7) - 0.36 * hw;
+      }
       if (this.slammedBy && this.slamPitch) { r.body.rotation.x = this.slamPitch; r.body.rotation.z = 0; } // swung over Tiger's head by the wrists (combat.slamCarry)
       if (this.legGrabbedBy && this.legAlpha !== undefined) { r.body.rotation.x = this.legAlpha; r.body.rotation.z = 0; } // held by the ankle: laid out along the giant swing (combat.legSwingStep)
       if (this.faceSlamPitch !== undefined && this.grabbedBy) { r.body.rotation.x = this.faceSlamPitch; r.body.rotation.z = 0; } // face slam = stomp: laid out on their back, horizontal under the stomping foot
       if (this.slamLean) r.body.rotation.x += this.slamLean; // ...by the attacker coming down onto them
       r.body.rotation.y = 0;
       // Superman punch lunge: stretch out along the dash (pitch the body toward the aim), eased in/out
+      this.supermanPunchStep(dt);
       const lng = act && act.type === 'punch' && act.lunge && !act.done && !act.pending && !(act.telegraph > 0) ? 1 : 0;
       this.lungeW = (this.lungeW || 0) + (lng - (this.lungeW || 0)) * Math.min(1, dt * (lng ? 14 : 7));
-      if (this.lungeW > 0.001) { const lp = THREE.MathUtils.clamp(Math.acos(THREE.MathUtils.clamp(this.aim.y, -1, 1)), 0.3, this.state === 'ground' ? 1.2 : 1.5);
-        r.body.rotation.x += (lp - r.body.rotation.x) * this.lungeW; r.body.rotation.z *= 1 - this.lungeW; }
+      const sm = this.smPunchW || 0;
+      if (sm > 0.001) { // ~50 deg heroic flight-lunge, not a flat plank
+        const lp = 0.90 + 0.08 * (this.smStrike || 0);
+        r.body.rotation.x += (lp - r.body.rotation.x) * sm; r.body.rotation.z *= 1 - sm;
+      } else if (this.lungeW > 0.001 && (this.def.noFly || this.def.swat)) {
+        const lp = THREE.MathUtils.clamp(Math.acos(THREE.MathUtils.clamp(this.aim.y, -1, 1)), 0.3, this.state === 'ground' ? 1.2 : 1.5);
+        r.body.rotation.x += (lp - r.body.rotation.x) * this.lungeW; r.body.rotation.z *= 1 - this.lungeW;
+      }
       if (this.def.wallRun) { // Black Feud wall-run: body laid back 90 deg so his feet are on the wall and his head points up it
         this.wallW = (this.wallW || 0) + ((this.wallRun ? 1 : 0) - (this.wallW || 0)) * Math.min(1, dt * WALLRUN.blend); if (this.wallW < 1e-3) this.wallW = 0;
         if (this.wallW > 0) { r.body.rotation.x = r.body.rotation.x * (1 - this.wallW) - Math.PI / 2 * this.wallW; r.body.rotation.z *= 1 - this.wallW; }
@@ -1970,6 +2346,7 @@ export class Hero {
     // hand thrusters come out of the palm marker when the hand is open (fist position when clenched), updated every frame
     // after the mixer + procedural layers (fireFx runs after animateSkin)
     if (src && this.anim?.hand) for (const sd of ['R', 'L']) { const S = this.anim.hand.sides[sd]; S.jet.position.lerpVectors(S.fistPos, S.palmPos, Math.min(1, (this.handOpen || 0) * 1.25)); }
+    this.tigerPunchFire(dt);
     if (this.jetGroup) { this.jetGroup.position.copy(this.pos); this.jetGroup.visible = this.visibleFlag; this.jetGroup.updateMatrixWorld(true); this.jetPts.update(dt, 3); }
     if (tigerRunJet && I > 0.25 && this.visibleFlag && this.anim?.hand) { // propulsion shockwave rings shed behind the palms (existing oriented-ring FX)
       this.tigerShockT = (this.tigerShockT ?? 0) - dt;
