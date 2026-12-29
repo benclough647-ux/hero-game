@@ -776,6 +776,17 @@ function headbuttSurface(h) {
   A.headbuttSurface = { head, forehead, face, up, fw };
   return A.headbuttSurface;
 }
+const TH = {
+  body: new THREE.Quaternion(), q: new THREE.Quaternion(), p: new THREE.Quaternion(), d: new THREE.Quaternion(),
+  target: new THREE.Quaternion(), local: new THREE.Quaternion(),
+  dir: new THREE.Vector3(), palm: new THREE.Vector3(), x: new THREE.Vector3(),
+  m: new THREE.Matrix4(), foot: new THREE.Quaternion(),
+};
+
+const _thCapes = ['cape_L1', 'cape_M1', 'cape_R1'];
+const _thEuler = new THREE.Euler(0, 0, 0, 'YXZ'), _thY = new THREE.Vector3(0, 1, 0);
+const ARM_KEYS_L = ['upper_arm.L', 'forearm.L', 'hand.L', 'thigh.L', 'shin.L', 'foot.L'];
+const ARM_KEYS_R = ['upper_arm.R', 'forearm.R', 'hand.R', 'thigh.R', 'shin.R', 'foot.R'];
 
 export class Hero {
   static legacyRun = typeof location !== "undefined" && /[?&]oldrun\b/.test(location.search); // ?oldrun: the pre-t164u retargeted run clip (review / revert)
@@ -1153,6 +1164,7 @@ export class Hero {
       this.applyFlyPoseHook();
     if (this.headbutt) this.headbuttPose(dt, false);
     if (this.slammedBy || rd?.headbuttVisual) this.headbuttVictimPose();
+    if (this.key === 'tiger') this.tigerHoverPose(dt);
     for (const e of BQ) e.last.copy(e.b.quaternion); // what we left in each bone (compared after the next mixer update)
     // LOD: swap to the decimated meshes (same skeleton) when the camera is far
     if (A.lod1.length) {
@@ -1165,6 +1177,116 @@ export class Hero {
       }
     }
   }
+  // Temper Tiger hovering (Ben t396u): slightly hunched, arms back and out, flexed claws, coiled knees.
+  // Only his slow idle hover; every other character and every combat / fast-flight / ground pose is unchanged.
+  tigerHoverPose(dt) {
+    if (this.key !== 'tiger' || !this.anim?.B) return;
+    const A = this.anim, B = A.B, hr = this.hitReact;
+    const busy = !!(this.action || this.ragdoll || this.ko || this.flip || this.wallRun || this.charge > 0 ||
+      this.grabbing || this.legGrabbing || this.grabbedBy || this.legGrabbedBy || this.slammedBy || this.finishedBy ||
+      this.knockT > 0 || this.stompFollow > 0 || (hr && (hr.active || hr.w > 0.01)) ||
+      (this.smPunchW || 0) > 0.05 || (this.holdW || 0) > 0.15 || (this.tacklerW || 0) > 0.05 ||
+      (this.tackledW || 0) > 0.05 || (this.stompW || 0) > 0.05 || (this.dangleW || 0) > 0.05 ||
+      (A.rag && A.rag.active && A.rag.w > 0.05));
+    let target = 0;
+    if (this.state === 'fly' && !busy && !this.superSpeed) {
+      target = 1 - THREE.MathUtils.smoothstep(this.vel.length(), 3, 20);
+      target *= 1 - THREE.MathUtils.smoothstep(this.flyBlend || 0, 0.65, 1);
+    }
+    // Ease in and out: linear phase through a smoothstep, so transitions start and finish without a pop.
+    let phase = this.tigerHoverPhase || 0;
+    const duration = target < phase ? (busy || this.state !== 'fly' ? 0.20 : 0.38) : 0.45;
+    const step = Math.max(0, dt) / duration;
+    phase = target > phase ? Math.min(target, phase + step) : Math.max(target, phase - step);
+    this.tigerHoverPhase = phase;
+    const w = phase * phase * (3 - 2 * phase);
+    this.tigerHoverW = w;
+    if (w <= 0) return;
+    const D = Math.PI / 180;
+    this.rig.root.updateMatrixWorld(true);
+    this.rig.body.getWorldQuaternion(TH.body);
+
+    // Rotate in the character's body frame: +X pitches the upper body forward (and sends hanging limbs backward).
+    const rot = (name, x, y, z) => {
+      const b = B(name); if (!b) return;
+      _thEuler.set(x * D * w, y * D * w, z * D * w, 'YXZ');
+      TH.d.setFromEuler(_thEuler);
+      TH.d.premultiply(TH.body);
+      TH.d.multiply(TH.p.copy(TH.body).invert());
+      b.getWorldQuaternion(TH.q).premultiply(TH.d);
+      b.parent.getWorldQuaternion(TH.p);
+      b.quaternion.copy(TH.p.invert().multiply(TH.q));
+      b.updateMatrixWorld(true);
+    };
+    const direction = (fwd, up, side) => TH.dir.set(side, up, fwd).normalize().applyQuaternion(TH.body);
+    const aim = (name, fwd, up, side, amount = 1) => {
+      this.aimBone(B(name), direction(fwd, up, side), w * amount);
+    };
+
+    const flex = Math.sin(this.t * 2.6);
+    rot('spine', 7 + flex * 0.4, 0, 0);
+    rot('chest', 8 + flex * 0.4, 0, 0);
+    rot('upper_chest', 8, 0, 0);
+    rot('neck', -9, 0, 0);
+    rot('head', -13, 0, 0);
+
+    // Keep the cape hanging naturally instead of flaring back with the forward torso lean.
+    for (const c of _thCapes) rot(c, -19, 0, 0);
+
+    for (let i = 0; i < 2; i++) {
+      const sd = i === 0 ? 'L' : 'R', k = i === 0 ? 1 : -1;
+      const arm = i === 0 ? ARM_KEYS_L : ARM_KEYS_R;
+      // Upper arms slightly back and outward; elbows bend naturally forward, keeping the hands near / behind the hips.
+      aim(arm[0], -0.48, -0.79, 0.38 * k, 0.95);
+      aim(arm[1], -0.20, -0.93, 0.30 * k, 0.95);
+
+      const S = A.hand?.sides[sd], hand = B(arm[2]);
+      if (hand && S) {
+        // Claws point down and slightly back, palms face mostly inward: a tense, non-twisted wrist.
+        TH.dir.set(0.18 * k, -0.97, -0.12).normalize().applyQuaternion(TH.body);
+        TH.palm.set(-0.78 * k, 0.05, 0.62).normalize().applyQuaternion(TH.body);
+        TH.palm.addScaledVector(TH.dir, -TH.palm.dot(TH.dir)).normalize();
+        TH.x.crossVectors(TH.dir, TH.palm).normalize();
+        TH.m.makeBasis(TH.x, TH.dir, TH.palm);
+        TH.target.setFromRotationMatrix(TH.m);
+        // local hand basis: X = Y cross palm, Y = fingers, Z = palm normal
+        TH.x.set(0, 1, 0).cross(S.palmN).normalize();
+        TH.m.makeBasis(TH.x, _thY, S.palmN);
+        TH.local.setFromRotationMatrix(TH.m);
+        TH.target.multiply(TH.local.invert());
+        hand.getWorldQuaternion(TH.q).slerp(TH.target, w);
+        hand.parent.getWorldQuaternion(TH.p);
+        hand.quaternion.copy(TH.p.invert().multiply(TH.q));
+        hand.updateMatrixWorld(true);
+
+        for (const F of S.fingers) {
+          const c = F.thumb ? (F.seg === 1 ? 0.16 : 0.40) : (F.seg === 1 ? 0.30 : 0.82 + 0.08 * flex);
+          TH.d.copy(F.rest).multiply(TH.q.setFromAxisAngle(F.curl, c));
+          if (F.seg === 1) TH.d.multiply(TH.q.setFromAxisAngle(F.palm, F.fan * 0.30));
+          F.bone.quaternion.slerp(TH.d, w);
+        }
+        hand.updateMatrixWorld(true);
+      }
+
+      const foot = B(arm[5]);
+      if (foot) foot.getWorldQuaternion(TH.foot);
+      if (i === 0) {
+        aim(arm[3], 0.39, -0.91, 0.14);
+        aim(arm[4], -0.31, -0.95, 0.04);
+      } else {
+        aim(arm[3], 0.22, -0.97, -0.14);
+        aim(arm[4], -0.39, -0.92, -0.04);
+      }
+      if (foot) {
+        // Keep the feet relaxed and pointing mostly down.
+        foot.getWorldQuaternion(TH.q);
+        foot.parent.getWorldQuaternion(TH.p);
+        foot.quaternion.copy(TH.p.invert().multiply(TH.q.slerp(TH.foot, 0.65)));
+        foot.updateMatrixWorld(true);
+      }
+    }
+  }
+
   // Temper Tiger grounded super sprint (Ben t307u): legs keep the new run_sprint cycle, the arms take his flying pose
   // (both arms swept back, open palms) from his fly_fast clip, eased in/out. Other characters untouched.
   tigerSprintArmPose(dt, rd, act) {
