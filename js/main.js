@@ -641,7 +641,7 @@ function preparePlayableVertrumites() {
     if (playableVerts[key] && !playableVerts[key].disposed) continue;
     const src = modelCache?.[key]?.skinned;
     const h = new Hero(key, scene, fx);
-    h.def = { ...h.def, hp: heroes[0].maxHp }; h.hp = h.maxHp = heroes[0].maxHp; // playable heroes have 3000 HP; enemy A / B keep 700
+    h.def = { ...h.def, hp: heroes[0].maxHp }; h.hp = h.maxHp = heroes[0].maxHp; // playable heroes have 3000 HP; enemy A / B keep 1000
     if (src) {
       h.adoptModels({ skinned: cloneSkinnedGltf(src) });
       h.setQuality?.(quality.preset);

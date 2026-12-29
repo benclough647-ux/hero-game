@@ -146,6 +146,24 @@ function makeReentryMat(layer) {
       }`
   });
 }
+// Normal of the terrain at an impact. Building roofs are flat; terrain comes from the same height field as collisions.
+export function surfaceNormalAt(city, p) {
+  const n = new THREE.Vector3(0, 1, 0);
+  if (!city || !p) return n;
+  const x = p.x, z = p.z;
+  const ground = city.groundAt ? city.groundAt(x, z) : city.heightAt?.(x, z);
+  if (city.groundAt && Number.isFinite(ground) && p.y > ground + 0.25) return n; // building roof
+  if (typeof city.normalAt === 'function') {
+    const v = city.normalAt(x, z);
+    if (v && [v.x, v.y, v.z].every(Number.isFinite) && v.lengthSq() > 1e-8) return n.copy(v).normalize();
+  }
+  const height = city.groundAt ? (a, b) => city.groundAt(a, b) : (a, b) => city.heightAt(a, b);
+  const d = 0.75;
+  const dx = (height(x + d, z) - height(x - d, z)) / (2 * d);
+  const dz = (height(x, z + d) - height(x, z - d)) / (2 * d);
+  if (!Number.isFinite(dx) || !Number.isFinite(dz)) return n;
+  return n.set(-dx, 1, -dz).normalize();
+}
 export class Effects {
   constructor(scene) {
     this.scene = scene;
@@ -189,6 +207,12 @@ export class Effects {
     const m = new THREE.Mesh(this.ringGeo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.6, side: THREE.DoubleSide, depthWrite: false }));
     m.position.copy(p); m.position.y += 0.3; this.scene.add(m); this.rings.push({ m, t: 0, maxR });
     this.lastShock = { maxR, kind: 'ring' };
+  }
+  // Surface impact: preserve the original flat-ground ring exactly; tilt the ring to match slopes and walls.
+  shockwaveSurface(p, normal, color = 0xffffff, maxR = 25) {
+    const n = normal && normal.lengthSq() > 1e-6 ? normal.clone().normalize() : UP;
+    if (n.y >= 0.9995) { this.shockwave(p, color, maxR); return; }
+    this.shockwaveOriented(p.clone().addScaledVector(n, 0.3), n, color, maxR, 0.6, 0.6);
   }
   // ring expanding in the plane perpendicular to dir
   shockwaveOriented(p, dir, color = 0xffffff, maxR = 40, dur = 0.6, opacity = 0.75) {
@@ -412,7 +436,8 @@ export class Effects {
     const k = Math.max(0.4, Math.min(1.4, intensity));
     const n = normal && normal.lengthSq() > 1e-6 ? normal.clone().normalize() : UP.clone();
     this.shockwaveOriented(pos.clone().addScaledVector(n, 0.35), n, 0xff8a2a, 42 + 34 * k, 0.65, 0.9);
-    this.shockwave(pos.clone().setY(Math.max(0.15, pos.y)), 0xff6a18, 34 + 28 * k);
+    if (n.y >= 0.9995) this.shockwave(pos.clone().setY(Math.max(0.15, pos.y)), 0xff6a18, 34 + 28 * k);
+    else this.shockwaveSurface(pos, n, 0xff6a18, 34 + 28 * k);
     this.flash(pos, 0xff7218, 125 * k, 0.42);
     const nF = Math.round(90 * k), nE = Math.round(60 * k);
     for (let i = 0; i < nF; i++) {

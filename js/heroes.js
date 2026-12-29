@@ -5,7 +5,7 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { sonicBoomSound, jetSound, fireBoomSound, whooshSound, windSound } from './audio.js';
-import { Particles } from './effects.js';
+import { Particles, surfaceNormalAt } from './effects.js';
 import { buildSprintClips } from './sprint.js';
 import { LightningTrail } from './blackfeud.js';
 // Hero definitions: game-ready GLB models (with primitive fallback), procedural whole-body poses,
@@ -13,7 +13,7 @@ import { LightningTrail } from './blackfeud.js';
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 const GRAV = 32;
 // Free-fall terminal velocity & high-altitude acceleration (shared with combat.js MOMENTUM)
-export const FALL_PHYSICS = { maxSpeed: 240, boostStart: 35, gravMax: 58 };
+export const FALL_PHYSICS = { maxSpeed: 420, boostStart: 35, gravMax: 58 };
 const phys = (o) => new THREE.MeshPhysicalMaterial(o);
 function mk(geo, mat, x, y, z, parent, sx = 1, sy = 1, sz = 1) { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.scale.set(sx, sy, sz); parent.add(m); return m; }
 const SPH = new THREE.SphereGeometry(1, 32, 20);
@@ -174,11 +174,11 @@ export const HERO_DEFS = {
   centurion: { name: 'CENTURION', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0,
     clavLift: 0 }, // shoulder layer: corr_* morph targets in cent_skinned.glb are always driven; clavLift = optional clavicle lift (0 = off, try 0.3)
   // the two villains (enemies; main.js also makes a dedicated playable Villain A character / Villain B ally): Centurion's rig + moves, no beams / roar / specials,
-  // 700 HP each, flying in Ben's reference pose (chest leading, body ~46 deg from vertical, arms swept back)
+  // 1000 HP each, flying in Ben's reference pose (chest leading, body ~46 deg from vertical, arms swept back)
   villainA: { name: 'VILLAIN A', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0,
-    villain: true, hp: 700, flyPitch: 0.8, flyHand: 'spread', color: '#d8dce4', thumbTuck: [0.5, 0.3, 0, 0] },
+    villain: true, hp: 1000, flyPitch: 0.8, flyHand: 'spread', color: '#d8dce4', thumbTuck: [0.5, 0.3, 0, 0] },
   villainB: { name: 'VILLAIN B', height: 1.83, build: centurionModel, run: 16, sprint: 34, fly: 90, flyBoost: 320, flyAccel: 3.5, turn: 7, style: 'clean', tackleSpeed: 240, mass: 1.0,
-    villain: true, hp: 700, flyPitch: 0.8, flyHand: 'spread', color: '#e8c070', thumbTuck: [0.5, 0.3, 0, 0] },
+    villain: true, hp: 1000, flyPitch: 0.8, flyHand: 'spread', color: '#e8c070', thumbTuck: [0.5, 0.3, 0, 0] },
   // Thrug reuses Villain A's 1.83 m rig with a *proportional* scale-up to Tiger height (no X/Z bulk inflate).
   // Body-shape hook: def.bodyMorph / def.bodyBones or Hero.bodyShapeHooks.villainC (morph targets or bone scales)
   // from /workspace/gideon/thrug_body/ can be dropped in later — do not invent a mesh reshape here.
@@ -470,6 +470,7 @@ const AI_KEYS = ['run', 'sprint', 'fly', 'flyBoost', 'tackleSpeed'];
 const CHASE_KEYS = ['run', 'sprint', 'fly']; // the chase bonus leaves flyBoost / tackle alone so boosting away still escapes
 export const MAX_HP = 3000; // each hero's health (bars and HP numbers show /3000)
 const _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion(), _ax = new THREE.Vector3(), _qI = new THREE.Quaternion();
+const _coilUp = new THREE.Vector3(), _coilFront = new THREE.Vector3();
 const _cq = new THREE.Quaternion(), _cp = new THREE.Quaternion(), _cd = new THREE.Quaternion(), _cv = new THREE.Vector3(), _cv2 = new THREE.Vector3(), _cf = new THREE.Vector3(), _cr = new THREE.Vector3(), _cu = new THREE.Vector3(), _c1 = new THREE.Vector3(), _c2 = new THREE.Vector3(), _c3 = new THREE.Vector3(), _c4 = new THREE.Vector3();
 // ---------- ragdoll joint layer ----------
 // Each driven bone gets a 3-DOF offset rotation (bone-local rotation vector) on top of the clip pose, integrated as a
@@ -1049,7 +1050,8 @@ export class Hero {
     if (!rd && act && !act.beam && (act.type === 'blast' || act.type === 'punch') && A.upperArmR) {
       const k = A.w[act.type] / Math.max(sum, 1e-3);
       const pitch = Math.asin(THREE.MathUtils.clamp(this.aim.y, -1, 1)) + this.rig.body.rotation.x;
-      const bone = A.upperArmR; this.rig.root.updateMatrixWorld(true);
+      const bone = act.type === 'punch' && this.punchingLeft() ? (A.B('upper_arm.L') || A.upperArmR) : A.upperArmR;
+      this.rig.root.updateMatrixWorld(true);
       this.rig.body.getWorldQuaternion(_q1); _ax.set(1, 0, 0).applyQuaternion(_q1);
       bone.parent.getWorldQuaternion(_q2);
       const qw = new THREE.Quaternion().setFromAxisAngle(_ax, -THREE.MathUtils.clamp(pitch, -1.3, 1.3) * k);
@@ -1097,13 +1099,29 @@ export class Hero {
   // Wind-up (flying in): ~50 deg forward lean, left arm straight at the target, right fist cocked high behind the shoulder,
   // left knee driven forward, right leg stretched back. Strike: right arm snaps straight out, left arm pulls back to the hip,
   // legs scissor (right knee forward, left leg back). strike = 0 wind-up, 1 full extension.
+  selectPunchSide(act) {
+    if (!act || act.type !== 'punch' || this.def.noFly || this.def.swat || this.key === 'blackFeud') return;
+    if (!act.smPunchSide) {
+      this.smPunchSide = this.smPunchSide === 'R' ? 'L' : 'R';
+      act.smPunchSide = this.smPunchSide;
+    }
+    this.smPunchSide = act.smPunchSide;
+  }
+  punchingLeft() {
+    return this.smPunchSide === 'L' && !this.def.noFly && !this.def.swat && this.key !== 'blackFeud';
+  }
+  punchFireSource() {
+    const side = this.punchingLeft() ? 'L' : 'R';
+    const hand = this.anim?.hand?.sides?.[side];
+    return hand ? hand.jet : this.anim?.B?.('hand.' + side);
+  }
   supermanPunchStep(dt) {
     const act = this.action;
     const eligible = !this.def.noFly && !this.def.swat && !this.ragdoll && !this.ko && !this.grabbedBy && !this.flip;
     const punching = eligible && !!act && act.type === 'punch';
     const S = this.smPunch || (this.smPunch = { w: 0, strike: 0, hold: 0, act: null, struck: false, burst: false });
     if (punching) {
-      if (S.act !== act) { S.act = act; S.strike = 0; S.hold = 0; S.struck = false; S.burst = false; }
+      if (S.act !== act) { S.act = act; S.strike = 0; S.hold = 0; S.struck = false; S.burst = false; this.selectPunchSide(act); }
       const tele = !!act.pending || act.telegraph > 0;
       let wantStrike = false;
       if (!tele) {
@@ -1134,33 +1152,69 @@ export class Hero {
     this.rig.root.updateMatrixWorld(true);
     const Rt = _cr.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)), U = _cu.set(0, 1, 0);
     const S = strike * strike * (3 - 2 * strike);
+    const left = this.punchingLeft(), mirror = left ? -1 : 1;
+    const lead = left ? 'R' : 'L', punch = left ? 'L' : 'R';
     const mix = (out, ax, ay, az, bx, by, bz) => {
-      out.set(0, 0, 0).addScaledVector(a, ax * (1 - S) + bx * S).addScaledVector(U, ay * (1 - S) + by * S).addScaledVector(Rt, az * (1 - S) + bz * S);
+      out.set(0, 0, 0).addScaledVector(a, ax * (1 - S) + bx * S).addScaledVector(U, ay * (1 - S) + by * S).addScaledVector(Rt, (az * (1 - S) + bz * S) * mirror);
       if (out.lengthSq() < 1e-8) out.copy(a);
       return out;
     };
     // torso twist: right shoulder loaded back in the wind-up, then driven through on the strike
-    const tw = (0.42 * (1 - S) - 0.38 * S) * w;
-    for (const [n, k] of [['spine', 0.45], ['chest', 0.35], ['upper_chest', 0.25]]) {
-      const b = B(n); if (!b) continue;
-      b.quaternion.multiply(_cd.setFromAxisAngle(_cv.set(0, 1, 0), tw * k));
+    const coiled = !this.def.noFly && !this.def.swat && this.key !== 'blackFeud';
+    if (coiled) {
+      // Rotate around the actual torso axis: draw the striking shoulder back, then drive it forward.
+      this.rig.body.getWorldQuaternion(_cq);
+      const axis = _c4.set(0, 1, 0).applyQuaternion(_cq).normalize();
+      const rotate = (n, angle) => {
+        const b = B(n); if (!b) return;
+        b.getWorldQuaternion(_cq);
+        _cq.premultiply(_cd.setFromAxisAngle(axis, angle));
+        b.parent.getWorldQuaternion(_cp);
+        b.quaternion.copy(_cp.invert().multiply(_cq));
+        b.updateMatrixWorld(true);
+      };
+      for (const [n, back, k] of [['spine', 0.20, 0.45], ['chest', 0.28, 0.35], ['upper_chest', 0.36, 0.25]])
+        rotate(n, (-back * (1 - S) + 0.38 * k * S) * w * mirror);
+      rotate('shoulder.' + punch, -0.30 * (1 - S) * w * mirror);
+      rotate('shoulder.' + lead, 0.12 * (1 - S) * w * mirror);
+    } else {
+      const tw = (0.42 * (1 - S) - 0.38 * S) * w;
+      for (const [n, k] of [['spine', 0.45], ['chest', 0.35], ['upper_chest', 0.25]]) {
+        const b = B(n); if (!b) continue;
+        b.quaternion.multiply(_cd.setFromAxisAngle(_cv.set(0, 1, 0), tw * k));
+      }
+      B('spine')?.updateMatrixWorld(true);
     }
-    B('spine')?.updateMatrixWorld(true);
     // lead arm L: straight forward at the target -> pulled back to the left hip
-    this.aimBone(B('upper_arm.L'), mix(_c3, 1.0, -0.02, -0.04, -0.35, -0.75, -0.3), w);
-    this.aimBone(B('forearm.L'), mix(_c3, 1.0, -0.04, -0.02, -0.7, -0.35, -0.18), w);
-    this.aimBone(B('hand.L'), mix(_c3, 1.0, -0.02, 0, -0.75, -0.25, -0.12), w * 0.9);
+    this.aimBone(B('upper_arm.' + lead), mix(_c3, 1.0, -0.02, -0.04, -0.35, -0.75, -0.3), w);
+    this.aimBone(B('forearm.' + lead), mix(_c3, 1.0, -0.04, -0.02, -0.7, -0.35, -0.18), w);
+    this.aimBone(B('hand.' + lead), mix(_c3, 1.0, -0.02, 0, -0.75, -0.25, -0.12), w * 0.9);
     // striking arm R: cocked back and high behind the shoulder -> full extension along the aim
-    this.aimBone(B('upper_arm.R'), mix(_c3, -0.85, 0.55, 0.28, 1.0, 0.02, 0.02), w);
-    this.aimBone(B('forearm.R'), mix(_c3, -0.35, 0.92, 0.08, 1.0, 0.0, 0), w);
-    this.aimBone(B('hand.R'), mix(_c3, 0.05, 0.9, 0.05, 1.0, 0, 0), w * 0.9);
+    if (coiled) {
+      // Elbow pulled behind the ribs; forearm folds up beside the shoulder, then snaps straight forward.
+      this.rig.body.getWorldQuaternion(_cq);
+      const up = _coilUp.set(0, 1, 0).applyQuaternion(_cq).normalize();
+      const front = _coilFront.set(0, 0, 1).applyQuaternion(_cq).normalize();
+      const coil = (back, lift, out, bx, by, bz) => {
+        _c2.copy(up).multiplyScalar(back).addScaledVector(front, lift).addScaledVector(Rt, out * mirror).normalize();
+        _c3.set(0, 0, 0).addScaledVector(a, bx).addScaledVector(U, by).addScaledVector(Rt, bz * mirror).normalize();
+        return _c3.multiplyScalar(S).addScaledVector(_c2, 1 - S);
+      };
+      this.aimBone(B('upper_arm.' + punch), coil(-0.80, -0.35, 0.48, 1.0, 0.02, 0.02), w);
+      this.aimBone(B('forearm.' + punch), coil(0.10, 0.88, 0.30, 1.0, 0.0, 0), w);
+      this.aimBone(B('hand.' + punch), coil(0.10, 0.88, 0.30, 1.0, 0, 0), w * 0.9);
+    } else {
+      this.aimBone(B('upper_arm.' + punch), mix(_c3, -0.85, 0.55, 0.28, 1.0, 0.02, 0.02), w);
+      this.aimBone(B('forearm.' + punch), mix(_c3, -0.35, 0.92, 0.08, 1.0, 0.0, 0), w);
+      this.aimBone(B('hand.' + punch), mix(_c3, 0.05, 0.9, 0.05, 1.0, 0, 0), w * 0.9);
+    }
     // legs scissor: wind-up left knee forward / right leg back; strike right knee forward / left leg back
-    this.aimBone(B('thigh.L'), mix(_c3, 0.82, -0.42, -0.08, -0.88, -0.38, -0.06), w);
-    this.aimBone(B('shin.L'), mix(_c3, -0.22, -0.96, -0.04, -0.96, -0.18, -0.04), w);
-    this.aimBone(B('foot.L'), mix(_c3, -0.35, -0.9, 0, -0.95, -0.2, 0), w * 0.75);
-    this.aimBone(B('thigh.R'), mix(_c3, -0.86, -0.4, 0.08, 0.84, -0.4, 0.08), w);
-    this.aimBone(B('shin.R'), mix(_c3, -0.96, -0.16, 0.04, -0.2, -0.96, 0.04), w);
-    this.aimBone(B('foot.R'), mix(_c3, -0.95, -0.18, 0, -0.32, -0.9, 0), w * 0.75);
+    this.aimBone(B('thigh.' + lead), mix(_c3, 0.82, -0.42, -0.08, -0.88, -0.38, -0.06), w);
+    this.aimBone(B('shin.' + lead), mix(_c3, -0.22, -0.96, -0.04, -0.96, -0.18, -0.04), w);
+    this.aimBone(B('foot.' + lead), mix(_c3, -0.35, -0.9, 0, -0.95, -0.2, 0), w * 0.75);
+    this.aimBone(B('thigh.' + punch), mix(_c3, -0.86, -0.4, 0.08, 0.84, -0.4, 0.08), w);
+    this.aimBone(B('shin.' + punch), mix(_c3, -0.96, -0.16, 0.04, -0.2, -0.96, 0.04), w);
+    this.aimBone(B('foot.' + punch), mix(_c3, -0.95, -0.18, 0, -0.32, -0.9, 0), w * 0.75);
     // head stays on the target along the punch line (tip the face up out of the forward lean)
     this.aimBone(B('neck'), _c2.copy(U).addScaledVector(a, 0.35), w * 0.75);
     this.aimBone(B('head'), _c2.copy(U).addScaledVector(a, 0.55), w * 0.7);
@@ -1190,8 +1244,7 @@ export class Hero {
       };
     }
     const ball = this.punchBall;
-    const hand = this.anim?.hand?.sides?.R;
-    const src = hand ? hand.jet : this.anim?.B?.('hand.R');
+    const src = this.punchFireSource();
     if (!src) return;
     src.getWorldPosition(_c1);
     const fl = 0.9 + 0.1 * Math.sin(this.t * 37) + 0.05 * Math.sin(this.t * 53);
@@ -1218,7 +1271,18 @@ export class Hero {
   tigerPunchImpact(pos, dir) {
     if (this.def.style !== 'fire' || this.def.swat) return;
     this.punchBurst = 1;
-    const p = pos || this.pos;
+    const src = this.punchFireSource();
+    let p = pos || this.pos;
+    if (src) {
+      this.rig.root.updateMatrixWorld(true);
+      const fist = src.getWorldPosition(new THREE.Vector3());
+      if (this.punchBall) {
+        this.punchBall.core.position.copy(fist);
+        this.punchBall.outer.position.copy(fist);
+        if (this.punchBall.halo) this.punchBall.halo.position.copy(fist);
+      }
+      if (!pos) p = fist;
+    }
     if (this.fx.fireExplosionMini) this.fx.fireExplosionMini(p, dir || this.aim, 0.26);
     else {
       this.fx.flash?.(p, 0xff7020, 120, 0.32);
@@ -1315,6 +1379,15 @@ export class Hero {
   }
   ragdollJoints(dt, R) {
     const rd = this.ragdoll, root = this.rig.root, hr = this.hitReact;
+    if (!rd && this.hitRecovery) {
+      // Fade out the existing spring offsets without injecting new airflow forces into the recovery flip.
+      if (R.active) for (const j of R.joints) {
+        if (j.rest) j.bone.quaternion.copy(j.rest);
+        const ang = j.th.length() * R.w;
+        if (ang > 1e-5) j.bone.quaternion.multiply(_rq.setFromAxisAngle(_rt.copy(j.th).normalize(), ang));
+      }
+      return;
+    }
     const hitActive = !rd && ((hr && hr.w > 0.01) || (this.tackledW || 0) > 0.05);
     const clothOnly = !rd && !hitActive && this.action?.type === 'tackle' && !!this.action.mode && this.action.mode !== 'drive';
     const hitTarget = hitActive ? Math.max(hr ? hr.w : 0, (this.tackledW || 0) * 0.7) : 0;
@@ -1511,8 +1584,27 @@ export class Hero {
   // Triggered whenever a character is punched, countered, blasted, or hit in any way.
   // Sets up the crunched C-curve + forward-trailing pose blend and injects an asymmetric double-pendulum
   // angular-velocity impulse into the skeleton's ragdoll springs (zero per-frame allocations).
+  // Mid-air recovery: quickly release the knocked-back pose so the tucked backflip is visible.
+  beginHitRecovery(blend = null) {
+    const hr = this.hitReact, R = this.anim?.rag;
+    this.ragBlend = blend;
+    this.hitRecovery = { t: 0, hitW: hr?.w || 0, ragW: R?.w || 0, tackledW: this.tackledW || 0 };
+    if (hr) { hr.active = false; hr.peak = 0; hr.t = 0; }
+  }
+  finishHitRecovery() {
+    this.hitRecovery = null;
+    const hr = this.hitReact, R = this.anim?.rag;
+    if (hr) { hr.active = false; hr.w = 0; hr.peak = 0; hr.t = 0; hr.rag = false; hr.control = false; }
+    this.tackledW = 0;
+    if (R) {
+      R.w = 0; R.active = false;
+      R.prevVel.copy(this.vel); R.prevW.set(0, 0, 0);
+      for (const j of R.joints) { j.th.set(0, 0, 0); j.w.set(0, 0, 0); if (j.rest) j.bone.quaternion.copy(j.rest); }
+    }
+  }
   triggerHitReact(dir, intensity = 0.85, isRagdoll = false) {
     if (this.finishedBy || this.grabbedBy || this.legGrabbedBy || this.slammedBy) return;
+    this.hitRecovery = null; // a new hit takes over from the current pose
     const hr = this.hitReact;
     let dx = dir ? dir.x : -Math.sin(this.yaw);
     let dy = dir ? dir.y : 0;
@@ -1573,7 +1665,7 @@ export class Hero {
   applyCrunchedTrailPose(B, F, U, Rt, e, seed = 0, loose = true) {
     const t = this.t;
     const fl = Math.sin(t * 9.2 + seed) * 0.08, fl2 = Math.sin(t * 7.8 + seed + 2.1) * 0.08;
-    if (loose && !this.ragdoll && this.hitReact?.w > 0) {
+    if (loose && !this.ragdoll && !this.hitRecovery && this.hitReact?.w > 0) {
       // Light recoil: hold a forward C-curve while the rest of the reaction recovers.
       const l = Math.min(1, e * 1.6), le = l * l * (3 - 2 * l), lh = this.hitReact;
       const fade = lh.active ? 1 : Math.min(1, lh.w / 0.25);
@@ -1612,6 +1704,9 @@ export class Hero {
     if (!A || !A.B || !hr) return;
     const rd = this.ragdoll;
     const locked = !!this.grabbedBy || !!this.legGrabbedBy || !!this.slammedBy || !!this.finishedBy;
+    if (!rd && this.hitRecovery) {
+      if (hr.w <= 0) return;
+    } else {
     let targetW = 0;
     if (!locked && hr.active) {
       hr.t += dt;
@@ -1623,6 +1718,7 @@ export class Hero {
         const bounceFade = rd.bounces > 0 ? Math.max(0, 1 - rd.bounces * 0.55) : 1;
         const timeFade = hr.t < hr.dur ? 1 : Math.max(0, 1 - (hr.t - hr.dur) / 0.35);
         targetW = airborne ? hr.peak * Math.max(speedK * 0.85, timeFade * 0.9) * bounceFade : 0;
+        if (rd.holdAirPose && !rd.hitGround && !this.tossHeld) targetW = hr.peak * 0.9;
         if (targetW < 0.02 && hr.t > 0.25) hr.active = false;
       } else {
         // Non-ragdoll hit (ray, fire, beam push, light hit): crisp recoil C-crunch + whip, then smooth recovery
@@ -1635,14 +1731,18 @@ export class Hero {
     }
     const rate = targetW > hr.w ? 24 : 7.5;
     hr.w += (targetW - hr.w) * Math.min(1, dt * rate);
-    if (hr.w < 0.008) { hr.w = 0; return; }
+    }
+    if (hr.w < 0.008) { if (!this.hitRecovery || rd) hr.w = 0; return; }
     if ((this.tackledW || 0) > 0.5) return; // tackledPose owns the frame while actively carried
     const e = hr.w * hr.w * (3 - 2 * hr.w);
     this.rig.root.updateMatrixWorld(true);
     // F = forward toward impact (opposite to knockback/flight velocity)
     const spd = this.vel.length();
     const F = _cf.set(-hr.dx, -hr.dy * 0.45, -hr.dz);
-    if (rd && spd > 6) {
+    if (rd && rd.holdAirPose && !rd.hitGround && !this.tossHeld) {
+      // Keep arms and legs forward toward the attacker throughout the airborne flight, including the fall.
+      F.set(Math.sin(this.yaw), 0, Math.cos(this.yaw));
+    } else if (rd && spd > 6) {
       _c1.copy(this.vel).multiplyScalar(-1 / spd);
       _c1.y *= 0.45;
       if (_c1.lengthSq() > 1e-4) F.lerp(_c1.normalize(), 0.55);
@@ -1878,6 +1978,7 @@ export class Hero {
     else this._prevPos.copy(this.pos);
     const d = this.mv, fire = d.style === 'fire', bf = !!d.noFly; this.t += dt;
     if (bf && this.state === 'fly') { this.state = 'air'; this.fromJump = false; } // Black Feud: anything that would put him in flight (counter, recover, respawn) just leaves him airborne
+    const steerInp = this.knockT > 0 ? NO_INP : inp;
     const stun = this.knockT > 0; if (stun) { this.knockT -= dt; inp = NO_INP; }
     else if ((this.grabbing && !this.action?.ram) || this.action?.type === 'counter') inp = NO_INP; // counter: scripted; choke hold / drive: the stick and B pick grab options instead (combat.chokeStep). Tackle steering reverted (Ben 28 Dec): the drive out of the hold no longer takes the stick
     else if (this.isPlayer && this.grabbing && this.action?.ram) inp = { ...inp, moveX: 0, moveY: 0, boost: 0, descend: 0, jump: false, jumpPressed: false }; // Tackle steering reverted (Ben 28 Dec): ram carry ignores the stick (B still lets go)
@@ -1954,8 +2055,37 @@ export class Hero {
       if (this.state !== 'fly') this.state = 'fly';
       this.vel.multiplyScalar(Math.exp(-dt * 7));
       const fl = city.heightAt(this.pos.x, this.pos.z, 0.5); if (this.pos.y < fl + 1.0) this.vel.y = Math.max(this.vel.y, (fl + 1.0 - this.pos.y) * 4);
-    } else if (this.isPlayer && this.grabbing && act && act.ram && this.state === 'fly') { // Tackle steering reverted (Ben 28 Dec): the ram carry flies straight on along the impact direction
-      const rd = act.ramDir0 || act.carryDir; this.vel.copy(rd).multiplyScalar(act.ramSpeed || this.vel.length());
+    } else if (this.isPlayer && this.grabbing && act && act.type === 'tackle' && act.mode === 'drive' && !bf && !this.groundOnly && (act.ram ? this.state === 'fly' : !stun)) {
+      // Ben t392u: freely steer a flying carry, always at full super-flight speed.
+      this.state = 'fly';
+      const dir = act.carryDir || (act.carryDir = (act.ramDir0 || this.aim).clone());
+      let yaw = Math.atan2(dir.x, dir.z), pitch = Math.asin(THREE.MathUtils.clamp(dir.y, -1, 1));
+      const wrap = v => Math.atan2(Math.sin(v), Math.cos(v));
+      let camYaw = null, camPitch = 0;
+      if (cam.forward && cam.forward.lengthSq() > 1e-8) {
+        camYaw = Math.atan2(cam.forward.x, cam.forward.z);
+        camPitch = Math.asin(THREE.MathUtils.clamp(cam.forward.y, -1, 1));
+        if (!act.steerCam) act.steerCam = { yaw: act.steerStartYaw ?? camYaw, pitch: act.steerStartPitch ?? camPitch };
+        yaw += wrap(camYaw - act.steerCam.yaw);
+        pitch += camPitch - act.steerCam.pitch;
+        act.steerCam.yaw = camYaw; act.steerCam.pitch = camPitch;
+      }
+      const mx = THREE.MathUtils.clamp(steerInp.moveX || 0, -1, 1);
+      yaw -= mx * 2.4 * dt; // +moveX turns toward screen right
+      if ((steerInp.moveY || 0) > 0.2 && camYaw !== null && Math.abs(mx) < 0.2) {
+        const k = 1 - Math.exp(-dt * 2.0 * Math.min(1, steerInp.moveY));
+        yaw += wrap(camYaw - yaw) * k;
+        pitch += camPitch * k - pitch * k;
+      }
+      pitch += ((steerInp.jump ? 1 : 0) - THREE.MathUtils.clamp(steerInp.descend || 0, 0, 1)) * 1.8 * dt;
+      pitch = THREE.MathUtils.clamp(pitch, -1.25, 1.25);
+      dir.set(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)).normalize();
+      this.aim.copy(dir);
+      const top = this.topTackleSpeed();
+      act.carrySpeed = top;
+      if (act.ram) act.ramSpeed = top;
+      this.ramHome = null;
+      this.vel.copy(dir).multiplyScalar(top);
     } else if ((bf || this.groundOnly) && act && act.type === 'tackle' && !act.ram && !act.pending && !(act.telegraph > 0) && !stun) {
       // Black Feud: the grab lunge and the neck-carry drive are runs along the ground (no flight)
       const pg = this.isPlayer === true && !this.grabbing, spd = this.grabbing ? act.carrySpeed : d.tackleSpeed * (pg ? PLAYER_GRAB.speed : 1);
@@ -1999,7 +2129,7 @@ export class Hero {
       if (this.pos.y <= floor) {
         this.pos.y = floor;
         if (this.vel.y < 0) {
-          if (this.state === 'air' || (this.state === 'fly' && (inp.descend > 0.2 || this.vel.y < -8))) this.land();
+          if (this.state === 'air' || (this.state === 'fly' && (inp.descend > 0.2 || this.vel.y < -8))) this.land(city);
           this.vel.y = 0;
         }
       }
@@ -2070,7 +2200,7 @@ export class Hero {
     if (nearGround) { const g = this.pos.clone(); g.y -= Math.min(this.pos.y, 3); this.fx.shockwave(g, 0xe8e2d0, 30); this.fx.dustBurst(g, 120, 35); }
   }
   startFly() { this.state = 'fly'; this.fromJump = false; if (this.def.style === 'fire') this.fireBurst(this.pos, 40, 10); }
-  land() { // superhero 'boom' landing: plant on the spot (no slide / run-out steps), impact scaled by momentum
+  land(city = null) { // superhero 'boom' landing: plant on the spot (no slide / run-out steps), impact scaled by momentum
     const impact = Math.max(0, -this.vel.y), hs = Math.hypot(this.vel.x, this.vel.z), wasFly = this.state === 'fly'; this.state = 'ground';
     const preMul = this.momentumMul || 1, preReentry = this.reentry || 0;
     this.reentry = 0; this.momentumMul = 1; this.momentumHits = 0; this.fx?.clearReentry?.(this);
@@ -2085,8 +2215,9 @@ export class Hero {
     } else { this.vel.y = 0; const c = Math.min(1, (this.superSprint ? this.mv.run * this.sprintMult() : this.mv.sprint) / Math.max(hs, 1e-3)); this.vel.x *= c; this.vel.z *= c; }
     this.lastLanding = { impact, hs, mom, boom, dur: boom ? this.landDur : 0, t: this.t };
     const g = this.pos.clone();
-    if (mom > 14) this.fx.shockwave(g, this.def.style === 'fire' ? 0xff7020 : 0xe8e2d0, Math.min(46, 4 + mom * 0.32)); // impact ring
-    const pw = this.fx.crash(g, V(0, 1, 0), mom, 'ground'); // dust + debris + crater, all scaled continuously
+    const surfaceN = surfaceNormalAt(city && typeof city.heightAt === 'function' ? city : null, g);
+    if (mom > 14) this.fx.shockwaveSurface(g, surfaceN, this.def.style === 'fire' ? 0xff7020 : 0xe8e2d0, Math.min(46, 4 + mom * 0.32)); // impact ring
+    const pw = this.fx.crash(g, surfaceN.clone(), mom, 'ground'); // dust + debris + crater, all scaled continuously
     if (pw) Hero.onCrash?.(g, this.fx.crashShake(pw));
     if (!wasFly && impact > 100) Hero.onHardFall?.(this, impact, preMul, preReentry);
   }
@@ -2094,6 +2225,7 @@ export class Hero {
     const v = V(), c0 = new THREE.Color(5, 3, 0.9), c1 = new THREE.Color(3, 0.35, 0.04);
     for (let i = 0; i < n; i++) { v.set((Math.random() - 0.5) * s * 2, Math.random() * s * 0.5, (Math.random() - 0.5) * s * 2); this.fx.fire.emit(p, v, 0.4 + Math.random() * 0.5, c0, c1); }
   }
+  topTackleSpeed() { return this.mv.flyBoost * SUPER_MULT; }
   flyUpdate(dt, inp, cam) {
     const d = this.mv;
     const dir = V().addScaledVector(cam.forward, inp.moveY).addScaledVector(cam.right, inp.moveX);
@@ -2121,6 +2253,18 @@ export class Hero {
     if (d.style === 'fire' && len === 0) this.vel.y -= 2 * dt;
   }
   animate(dt, hs) {
+    if (this.hitRecovery && !this.ragdoll) {
+      const f = this.hitRecovery;
+      f.t += dt;
+      const u = Math.min(1, f.t / 0.12);
+      if (u >= 1 - 1e-6) this.finishHitRecovery();
+      else {
+        const k = 1 - u * u * (3 - 2 * u);
+        if (this.hitReact) this.hitReact.w = f.hitW * k;
+        if (this.anim?.rag) this.anim.rag.w = f.ragW * k;
+        this.tackledW = f.tackledW * k;
+      }
+    }
     const r = this.rig, fly = this.state === 'fly', fire = this.def.style === 'fire', sp = this.vel.length();
     this.flyBlend += ((fly ? Math.min(1, sp / 25) : 0) - this.flyBlend) * Math.min(1, dt * 4);
     const fb = this.flyBlend;
@@ -2193,7 +2337,10 @@ export class Hero {
         const f = this.flip; f.t += dt; const u = Math.min(1, f.t / f.dur), e = u * u * (3 - 2 * u);
         _q1.copy(f.q0).slerp(_qI, Math.min(1, f.t / 0.16));
         r.body.quaternion.copy(_q1).multiply(_q2.setFromAxisAngle(_ax.set(1, 0, 0), -Math.PI * 2 * e));
-        if (u >= 1) { this.flip = null; r.body.rotation.set(0, 0, 0); }
+        if (u >= 1) {
+          this.flip = null; r.body.rotation.set(0, 0, 0);
+          if (this.hitRecovery) this.finishHitRecovery();
+        }
       }
       if (this.ragBlend) { // grabbed out of a ragdoll tumble (combat.grab): ease from the tumble pose into the held pose
         const b = this.ragBlend; b.t += dt; const u = Math.min(1, b.t / b.dur), e = u * u * (3 - 2 * u);

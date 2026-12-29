@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { PLAYER_GRAB, FALL_PHYSICS, Hero } from './heroes.js';
 import { BoltBeam } from './blackfeud.js';
+import { surfaceNormalAt } from './effects.js';
 import { tigerTackleRoar, whooshSound, roarSound, fireBlastSound, punchSound, laserSound, setWorldSfx, sonicBoomSound, firePunchSound } from './audio.js';
 // Combat: the player (Tiger or Centurion) vs two computer-controlled villains at once (coordinated: one grab at a time,
 // staggered attacks), beams (Tiger roar blast / Centurion eye beam) for the player and for those two as an AI ally,
@@ -16,9 +17,10 @@ export const LOCK = { range: 520, lose: 800, loseT: 1.0, koT: 1.5 };
 // Same-direction hits stack velocity up to maxSpeed, multiply damage up to maxMul,
 // and ignite a fiery atmospheric re-entry bow-shock near/at maxSpeed (also reached on high-altitude free-falls).
 export const MOMENTUM = {
-  maxSpeed: FALL_PHYSICS.maxSpeed, // 240 m/s
-  reentryMin: 185,                 // ~77% of maxSpeed: re-entry bow-shock begins to ignite
-  reentryFull: 230,                // 100% white-hot atmospheric re-entry intensity
+  maxSpeed: FALL_PHYSICS.maxSpeed, // 420 m/s
+  reentryMin: 310,                 // ~74% of maxSpeed: re-entry bow-shock begins to ignite
+  reentryFull: 395,                // 100% white-hot atmospheric re-entry intensity
+  stackPush: [2.0, 3.0],           // incoming impulse multiplier for the 2nd and 3rd+ same-direction hits
   alignDot: 0.25,                  // min dot(curVelDir, hitDir) to stack directional momentum
   minCurSpeed: 8,                  // min existing speed (m/s) to count as moving for stacking
   maxMul: 3.0,                     // max damage multiplier at maxSpeed (1.0x -> 3.0x)
@@ -28,6 +30,10 @@ export const MOMENTUM = {
   fallBoostStart: FALL_PHYSICS.boostStart,
   fallGravMax: FALL_PHYSICS.gravMax,
 };
+function stackedPushMul(target) {
+  const nextHits = Math.min(MOMENTUM.maxTier, (target.momentumHits || 0) + 1);
+  return nextHits === 1 ? MOMENTUM.stackPush[0] : MOMENTUM.stackPush[1];
+}
 export function momentumMulForSpeed(speed) {
   if (!Number.isFinite(speed) || speed <= MOMENTUM.mulStart) return 1;
   const t = clamp((speed - MOMENTUM.mulStart) / (MOMENTUM.maxSpeed - MOMENTUM.mulStart), 0, 1);
@@ -318,6 +324,20 @@ export class Combat {
     return best || this.enemies[0] || null;
   }
   // ---------- lock-on ----------
+  dropTackleLock() {
+    this.setLock(false);
+    if (this.reticle) this.reticle.visible = false;
+    if (this.cam) { this.cam.lockTarget = null; this.cam.lockYaw = 0; this.cam.lockPitch = 0; }
+  }
+  initTackleSteering(h, act) {
+    const speed = h.topTackleSpeed();
+    act.carrySpeed = speed;
+    if (act.ram) act.ramSpeed = speed;
+    const fwd = this.cam?.forward || this.camFwd;
+    if (fwd) { act.steerStartYaw = Math.atan2(fwd.x, fwd.z); act.steerStartPitch = Math.asin(clamp(fwd.y, -1, 1)); }
+    h.vel.copy(act.carryDir).multiplyScalar(speed);
+    h.ramHome = null;
+  }
   setLock(v, tgt = null) { if (v && !tgt) tgt = (this.enemies || []).find(e => !e.ko) || null; // no target given: first standing villain
     this.lockOn = v && !!tgt; this.lockTgt = this.lockOn ? tgt : null; this.lockLostT = 0; this.lockPop = this.lockOn ? 1 : 0; }
   bestLock(P, range = LOCK.range) { // nearest to the screen centre (and close) within range
@@ -337,7 +357,9 @@ export class Combat {
   }
   updateLock(dt, P, enemies, inp) {
     if (enemies && !Array.isArray(enemies)) enemies = [enemies]; if (enemies) this.enemies = enemies;
-    if (inp && inp.lockPressed) {
+    const playerTackle = !!P && P.action?.type === 'tackle';
+    if (playerTackle && (this.lockOn || this.lockTgt)) this.dropTackleLock();
+    if (inp && inp.lockPressed && !playerTackle) {
       if (this.lockOn) { this.setLock(false); this.hud?.say('Lock off'); }
       else { const t = this.bestLock(P); if (t) { this.setLock(true, t); this.hud?.say(`Locked on: ${t.def.name}`); } else this.hud?.say('No target in range'); }
     }
@@ -474,6 +496,8 @@ export class Combat {
     h.aim.copy(aim).normalize();
     if (move === 'tackle' && (h.def.noFly || h.groundOnly)) { h.aim.y = 0; if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); } // Black Feud: the grab lunge runs along the ground
     h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
+    if (move === 'punch') h.selectPunchSide?.(h.action);
+    if (move === 'tackle' && (h === this.player || h.isPlayer)) this.dropTackleLock();
     h.cd[move] = MOVES[move].cd * (this.isEnemyThrug(h) ? 1 / C_ENEMY_SPD.mul : 1) * (this.isAllyAI(h) ? ALLY_ATK.delayMul : 1); // enemy Thrug: 2x attack speed; the AI ally recovers twice as fast as an enemy
     if (move === 'blast' && (h.def.style === 'clean' || h.def.style === 'fire' || h.def.lightning)) { Object.assign(h.action, { beam: true, dur: 99, onT: 0, hitT: 0, dmgAcc: 0 }); h.cd.blast = 0; }
     const villainAtk = h !== this.player && !!h.def.villain && !h.playable && (kind === 'punch' || kind === 'grab' || kind === 'tackle');
@@ -624,7 +648,7 @@ export class Combat {
     if (align <= MOMENTUM.alignDot) return 1;
     const imp = speed / (target.def.mass || 1);
     const cap = Math.max(MOMENTUM.maxSpeed, imp);
-    const projected = Math.min(cap, curSpd * align + imp);
+    const projected = Math.min(cap, curSpd * align + imp * stackedPushMul(target));
     return momentumMulForSpeed(projected);
   }
   // knockback goes exactly along `dir` (plus an optional explicit `up`, 0 by default): no forced lift, so a hit aimed down
@@ -644,7 +668,7 @@ export class Combat {
       stacked = true;
       const aligned = curSpd * align;
       const cap = Math.max(MOMENTUM.maxSpeed, imp);
-      const newSpd = Math.min(cap, aligned + imp);
+      const newSpd = Math.min(cap, aligned + imp * stackedPushMul(target));
       t2.copy(target.vel).addScaledVector(hd, -aligned).multiplyScalar(0.25);
       target.vel.copy(hd).multiplyScalar(newSpd).add(t2);
       if (target.vel.length() > cap) target.vel.setLength(cap);
@@ -669,22 +693,24 @@ export class Combat {
     return { speed: finalSpd, stacked, momentumMul: target.momentumMul, reentry: target.reentry };
   }
   startRagdoll(h, spin = 6) { h.ragBlend = null;
+    h.hitRecovery = null;
+    if (h.flip?.recovery) h.flip = null; // a new knockback cancels the interrupted recovery flip
     if (h.legGrabbing && h.action?.type === 'leggrab') this.releaseLeg(h);
     this.clearWarn(h); h.action = null; h.knockT = 0; h.charge = 0; h.endSprint?.(); h.landT = 0;
     if (h.grabbing) this.releaseGrab(h);
     const hs = Math.hypot(h.vel.x, h.vel.z);
     // Face the impact origin (-vel) on initial launch so the crunched C-curve & trailing limbs open cleanly toward the attacker
-    if (!h.ragdoll && hs > 3) h.yaw = Math.atan2(-h.vel.x, -h.vel.z);
-    const q = h.ragdoll ? h.ragdoll.q : new THREE.Quaternion().setFromAxisAngle(V(1, 0, 0), -0.34);
+    if (hs > 3) h.yaw = Math.atan2(-h.vel.x, -h.vel.z);
+    const q = new THREE.Quaternion().setFromAxisAngle(V(1, 0, 0), -0.34);
     // spin mostly about the axis perpendicular to travel (tumble head over heels)
     const lv = t2.copy(h.vel).applyAxisAngle(V(0, 1, 0), -h.yaw); // velocity in root space
     const axis = V(lv.z, 0, -lv.x); if (axis.lengthSq() < 1e-4) axis.set(1, 0, 0); axis.normalize();
     axis.x += (Math.random() - 0.5) * 0.5; axis.y += (Math.random() - 0.5) * 0.6; axis.normalize();
-    // Restrained initial pitch/roll drift during the rocket-backwards C-curve phase; full tumble spin engages after ~0.48s or on bounce
+    // Ben t393u: hold the forward C-curve without tumbling until the first ground contact.
     const fullSp = Math.min(16, Math.max(spin, h.vel.length() * 0.12)) + Math.random() * 2.5;
-    const initSp = Math.min(2.2, fullSp * 0.18);
     h._recoverRoll = null; h._recoverT = 0; h._recoverTried = false;
-    h.ragdoll = { q, av: axis.clone().multiplyScalar(initSp), fullAv: axis.multiplyScalar(fullSp), launchDur: 0.48, t: 0, rest: 0, getUp: 0, flail: 1, bounces: 0, floor: 0 };
+    h.ragdoll = { q, av: V(), fullAv: axis.multiplyScalar(fullSp), launchDur: 0.48, t: 0, rest: 0, getUp: 0, flail: 1, bounces: 0, floor: 0,
+      holdAirPose: true, hitGround: false, airQ: q.clone() };
     h.state = 'air';
     if (h.pos.y < 0.05) h.pos.y = 0.05;
     h.triggerHitReact?.(h.vel, clamp(0.72 + h.vel.length() / 65, 0.72, 1.0), true);
@@ -721,7 +747,9 @@ export class Combat {
     const pw = clamp(speed / 100, 0.4, 3);
     this.fx.impact(hitPoint, normal, pw, false);
     if (pw > 1.3) { this.fx.impact(hitPoint.clone().add(t4.set(0, 2.5, 0)), normal, pw * 0.6, false); this.fx.dustBurst(hitPoint.clone().setY(Math.max(0, hitPoint.y - 2)), 60 + speed * 0.3, 20 + speed * 0.1); }
-    this.fx.shockwave(hitPoint.clone().setY(Math.max(0, hitPoint.y - 1)), 0xd8d0c0, Math.min(80, 8 + speed * 0.22));
+    const secondary = hitPoint.clone().setY(Math.max(0, hitPoint.y - 1));
+    if (!normal || normal.clone().normalize().y >= 0.9995) this.fx.shockwave(secondary, 0xd8d0c0, Math.min(80, 8 + speed * 0.22));
+    else this.fx.shockwaveSurface(hitPoint, normal, 0xd8d0c0, Math.min(80, 8 + speed * 0.22));
     this.fx.shockwaveOriented?.(hitPoint.clone().addScaledVector(normal, 0.3), normal, 0xfff0d8, Math.min(60, 6 + speed * 0.15), 0.6, 0.7);
     this.shakeNear(hitPoint, Math.max(0.3, this.fx.crashShake(cpw)));
     this.releaseGrab(att);
@@ -869,7 +897,7 @@ export class Combat {
     const re = Math.max(preReentry || 0, reentryForSpeed(impact));
     this.damage(h, 0.15 * impact * mm, null, 'ground', { speed: impact, momentumMul: mm, reentry: re });
     if (re > 0.05) {
-      this.fx.reentryImpact?.(h.pos.clone(), V(0, 1, 0), re);
+      this.fx.reentryImpact?.(h.pos.clone(), surfaceNormalAt(this.city, h.pos), re);
       this.shakeNear(h.pos, 0.75 + 0.65 * re);
     }
   }
@@ -946,7 +974,7 @@ export class Combat {
     if (act.type === 'punch' && !act.pending && !act.done) { // active strike window: a fast flyer can't pass through the target
       const pt = act.swingT !== undefined && a !== this.player ? act.swingT : act.t;
       if (pt >= (a.vel.length() > 20 || act.dashed ? 0.05 : m.hitAt)) {
-        if (!act.swung) { act.swung = true; this.burst(this.handPos(a, V()), a, 14, 6); }
+        if (!act.swung) { act.swung = true; this.burst(a.punchingLeft?.() ? this.fistL(a, V()) : this.handPos(a, V()), a, 14, 6); }
         if (this.tryPunch(a, b)) { act.done = true; act.warn = false; this.endDash(a, act); if (act.dash === null) a.vel.multiplyScalar(0.3); }
         else if (pt > 0.34) { act.done = true; act.warn = false; }
       }
@@ -1068,6 +1096,10 @@ export class Combat {
   startRam(P, v, sp) {
     const dir = P.vel.clone().normalize();
     P.action = { type: 'tackle', t: 0, dur: MOVES.tackle.dur, done: false, target: v, ram: true, mode: 'drive', grabT: 0, carryDir: dir.clone(), ramDir0: dir.clone(), carrySpeed: sp, ramSpeed: sp };
+    if (P === this.player || P.isPlayer) {
+      this.dropTackleLock();
+      if (!P.def.noFly && !P.groundOnly) this.initTackleSteering(P, P.action);
+    }
     if (v.ragdoll) { v.ragBlend = { q: v.rig.body.quaternion.clone(), y: v.rig.body.position.y, t: 0, dur: 0.25 }; v.ragdoll = null; }
     P.grabbing = v; v.grabbedBy = P; v.action = null; v.knockT = 0; v.state = 'air'; v.endSuper?.();
     P.impactBoom?.(dir); this.shakeNear(P.pos, 0.6);
@@ -1220,6 +1252,10 @@ export class Combat {
         act.mode = 'drive'; act.carryDir = dir; a.aim.copy(dir); act.carrySpeed = a.mv.tackleSpeed * 1.25; act.grabT = 0;
         if (a.isPlayer) { a.impactBoom?.(dir); this.stats.hits.push({ t: this.t, kind: 'driveBoom', amount: 0, attacker: a.key }); } // your tackle out of the grab: sonic / flame boom (Ben t100u; villains' drives stay as they were)
         a.vel.copy(dir).multiplyScalar(act.carrySpeed * 0.6);
+        if (isP) {
+          this.dropTackleLock();
+          if (!a.def.noFly && !a.groundOnly) this.initTackleSteering(a, act);
+        }
         this.fx.shockwaveOriented?.(this.chest(a, V()).addScaledVector(dir, -0.6), dir, a.def.style === 'fire' ? 0xff8a30 : 0xe8e2d0, 14, 0.45, 0.7);
         if (a.def.style === 'fire') a.fireBurst(a.pos, 60, 16); else this.burst(this.chest(a, V()), a, 30, 10);
         whooshSound(a.def.style === 'fire'); this.shakeNear(a.pos, 0.3);
@@ -1388,16 +1424,18 @@ export class Combat {
     // impact: crater, dust plume and damage all scale with the dive momentum
     const speed = S.v + 0.5 * S.carry, pt = V(head.x, fl, head.z);
     const heat = S.heat || 0;
+    const surfaceN = surfaceNormalAt(this.city, pt);
     this.clearStompReentry(a);
-    if (heat > 0.01) this.fx.reentryImpact?.(pt, V(0, 1, 0), heat);
+    if (heat > 0.01) this.fx.reentryImpact?.(pt, surfaceN, heat);
     this.releaseGrab(a); a.action = null; a.slamLean = 0; a.slamSpeed = 0;
     b.faceSlamPitch = undefined; b.pos.set(head.x, fl + 0.05, head.z); a.stompFollow = 0.28; // follow-through: hold the stomp pose a beat after impact
     const dmg = this.damage(b, Math.min(SLAM.dmgMax, SLAM.dmg0 + SLAM.dmgK * speed), a, 'faceSlam', { speed: Math.round(speed), cap: SLAM.dmgMax, height: +S.h0.toFixed(1) });
-    const cp = this.fx.crash(pt.clone(), V(0, 1, 0), mom(speed * 1.25, b), 'ground');
-    this.fx.destruction?.stompShockwave(pt.clone()); // brown dust shockwave, 3x the largest attack shockwave
+    const cp = this.fx.crash(pt.clone(), surfaceN.clone(), mom(speed * 1.25, b), 'ground');
+    this.fx.destruction?.stompShockwave(pt.clone(), surfaceN); // brown dust shockwave, 3x the largest attack shockwave
     this.fx.dustBurst(pt, Math.round(80 + speed * SLAM.dustK), 18 + speed * 0.07);
-    this.fx.shockwave(pt.clone().setY(fl + 0.1), 0x8a5a30, Math.min(90, 12 + speed * 0.22) * 3); // brown pressure ring, 3x
-    this.fx.impact(pt.clone().setY(fl + 0.3), V(0, 1, 0), clamp(speed / 100, 0.6, 3), false);
+    this.fx.shockwaveSurface(pt.clone().setY(fl + 0.1), surfaceN, 0x8a5a30, Math.min(90, 12 + speed * 0.22) * 3); // brown pressure ring, 3x
+    const slamDecal = surfaceN.y >= 0.9995 ? pt.clone().setY(fl + 0.3) : pt.clone().addScaledVector(surfaceN, 0.3);
+    this.fx.impact(slamDecal, surfaceN, clamp(speed / 100, 0.6, 3), false);
     this.fx.flash(pt.clone().setY(fl + 1), fire ? 0xff7020 : 0xfff0c0, 120 + speed * 0.4, 0.4);
     this.burst(pt.clone().setY(fl + 0.5), a, 120, 26); this.shakeNear(pt, Math.max(0.7, this.fx.crashShake(cp)));
     this.punchSfx(1, a, b);
@@ -1704,7 +1742,13 @@ export class Combat {
     h._recoverTried = true;
     if (h._recoverRoll >= C_RECOVER.chance) return;
     if (rd) this.recover(h);
-    else { h.knockT = 0; h.vel.multiplyScalar(0.15); h.vel.y = Math.max(h.vel.y, 6); h.state = 'fly'; h.rig.body.rotation.set(0, 0, 0); }
+    else {
+      h.knockT = 0; h.vel.multiplyScalar(0.15); h.vel.y = Math.max(h.vel.y, 6); h.state = 'fly';
+      if (h.pos.y > this.city.heightAt(h.pos.x, h.pos.z, 0.5) + 0.6) {
+        h.flip = { t: 0, dur: 0.55, q0: h.rig.body.quaternion.clone(), recovery: true };
+      } else h.rig.body.rotation.set(0, 0, 0);
+      h.beginHitRecovery?.();
+    }
     this.stats.hits.push({ t: this.t, kind: 'midRecover', amount: 0, target: h.key, roll: +h._recoverRoll.toFixed(3) });
   }
   recover(h) {
@@ -1713,7 +1757,8 @@ export class Combat {
     h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
     h.vel.multiplyScalar(0.12); h.vel.y = Math.max(h.vel.y, 7);
     const fl = this.city.heightAt(h.pos.x, h.pos.z, 0.5); if (h.pos.y < fl + 0.6) h.pos.y = fl + 0.6;
-    h.state = 'fly'; h.flip = { t: 0, dur: 0.55, q0 }; h.cd.recover = 1.4;
+    h.state = 'fly'; h.flip = { t: 0, dur: 0.55, q0, recovery: true }; h.cd.recover = 1.4;
+    h.beginHitRecovery?.();
     const c = this.chest(h, V()), fire = h.def.style === 'fire';
     this.fx.shockwaveOriented?.(c, V(0, 1, 0), fire ? 0xff8a30 : 0xfff2d0, 9, 0.4, 0.75);
     this.fx.flash(c, fire ? 0xff7020 : 0xfff0c0, 45, 0.25);
@@ -2060,7 +2105,7 @@ export class Combat {
         }
       }
       if (p.pos.y < 0 || this.city.heightAt(p.pos.x, p.pos.z) > p.pos.y) {
-        const w = this.wallHit(p.pos, 0.1); const n = w ? w.normal : V(0, 1, 0);
+        const w = this.wallHit(p.pos, 0.1); const n = w ? w.normal : surfaceNormalAt(this.city, p.pos.clone().setY(this.city.groundAt ? this.city.groundAt(p.pos.x, p.pos.z) : p.pos.y));
         if (p.pos.y >= 0) this.fx.impact(p.pos.clone().addScaledVector(p.vel, -0.01), n, 0.4, true);
         this.explode(p.pos, 0.8); return false;
       }
@@ -2114,25 +2159,46 @@ export class Combat {
       }
       if (h.pos.y <= floor) {
         h.pos.y = floor; onGround = true;
+        const firstGround = rd.holdAirPose && !rd.hitGround;
+        if (firstGround) {
+          rd.hitGround = true;
+          // Start rolling backward (head tips away from the attacker) only after touching the ground.
+          const roll = clamp(rd.fullAv ? rd.fullAv.length() : 6, 5, 12);
+          rd.av.set(-roll, 0, 0);
+          rd.fullAv = null;
+        }
         if (h.vel.y < -4) {
           const imp = -h.vel.y;
+          const surfaceN = surfaceNormalAt(this.city, h.pos);
           // punched down into the ground: the ground soaks the hit (crater + a small bounce), it doesn't fling them back up
           h.vel.y = rd.punchedDown ? Math.min(imp * 0.32, 5) : imp * 0.32; rd.punchedDown = false;
           h.vel.x *= 0.75; h.vel.z *= 0.75; rd.av.multiplyScalar(0.6); rd.bounces++;
           // glancing ground hits kick the body into a roll along the slide direction
           const lv = t4.copy(h.vel).applyAxisAngle(t1.set(0, 1, 0), -h.yaw), hs = Math.hypot(lv.x, lv.z);
-          if (hs > 3) rd.av.add(t1.set(lv.z, 0, -lv.x).multiplyScalar(0.35 / 0.45)).add(t4.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).multiplyScalar(2));
-          const gs = Math.hypot(imp, Math.hypot(h.vel.x, h.vel.z) * 0.3), cp = this.fx.crash(h.pos.clone(), V(0, 1, 0), mom(gs, h), 'ground'); // continuous with momentum
+          if (!firstGround && hs > 3) rd.av.add(t1.set(lv.z, 0, -lv.x).multiplyScalar(0.35 / 0.45)).add(t4.set(Math.random() - .5, Math.random() - .5, Math.random() - .5).multiplyScalar(2));
+          const gs = Math.hypot(imp, Math.hypot(h.vel.x, h.vel.z) * 0.3), cp = this.fx.crash(h.pos.clone(), surfaceN.clone(), mom(gs, h), 'ground'); // continuous with momentum
           if (cp) this.shakeNear(h.pos, this.fx.crashShake(cp));
           if (imp > 30) {
             const mm = Math.max(h.momentumMul || 1, momentumMulForSpeed(imp));
             const re = Math.max(h.reentry || 0, reentryForSpeed(imp));
             this.damage(h, 0.15 * imp * mm, null, 'ground', { speed: imp, momentumMul: mm, reentry: re });
-            this.fx.shockwave(h.pos, re > 0.1 ? 0xff7a20 : 0xd8d0c0, Math.min(re > 0.1 ? 75 : 40, imp * (re > 0.1 ? 0.34 : 0.3)));
-            if (re > 0.1) { this.fx.reentryImpact?.(h.pos.clone(), V(0, 1, 0), re); this.shakeNear(h.pos, 0.8 + 0.6 * re); }
+            this.fx.shockwaveSurface(h.pos, surfaceN, re > 0.1 ? 0xff7a20 : 0xd8d0c0, Math.min(re > 0.1 ? 75 : 40, imp * (re > 0.1 ? 0.34 : 0.3)));
+            if (re > 0.1) { this.fx.reentryImpact?.(h.pos.clone(), surfaceN.clone(), re); this.shakeNear(h.pos, 0.8 + 0.6 * re); }
             h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
           }
-        } else { h.vel.y = 0; }
+        } else {
+          if (firstGround) {
+            const surfaceN = surfaceNormalAt(this.city, h.pos);
+            const into = -h.vel.dot(surfaceN);
+            if (surfaceN.y < 0.9995 && into > 30) {
+              const re = Math.max(h.reentry || 0, reentryForSpeed(into));
+              this.fx.crash(h.pos.clone(), surfaceN.clone(), mom(into, h), 'ground');
+              this.fx.shockwaveSurface(h.pos, surfaceN, re > 0.1 ? 0xff7a20 : 0xd8d0c0, Math.min(re > 0.1 ? 75 : 40, into * (re > 0.1 ? 0.34 : 0.3)));
+              if (re > 0.1) this.fx.reentryImpact?.(h.pos.clone(), surfaceN.clone(), re);
+            }
+          }
+          h.vel.y = 0;
+        }
       }
     }
     if (onGround && Math.abs(h.vel.y) < 0.5) {
@@ -2143,7 +2209,10 @@ export class Combat {
         rd.av.lerp(t1.set(lv.z, 0, -lv.x).normalize().multiplyScalar(Math.min(9, hs * 0.55 / 0.45)), Math.min(1, dt * 3));
       } else { const f = Math.exp(-dt * 5); h.vel.x *= f; h.vel.z *= f; rd.av.multiplyScalar(Math.exp(-dt * 6)); }
     }
-    if (rd.fullAv && rd.getUp <= 0 && rd.rest <= 0 && (rd.bounces > 0 || rd.t >= (rd.launchDur || 0.48))) {
+    if (rd.holdAirPose && !rd.hitGround && !h.tossHeld) {
+      rd.av.set(0, 0, 0);
+      rd.q.copy(rd.airQ);
+    } else if ((!rd.holdAirPose || rd.hitGround) && rd.fullAv && rd.getUp <= 0 && rd.rest <= 0 && (rd.bounces > 0 || rd.t >= (rd.launchDur || 0.48))) {
       rd.av.lerp(rd.fullAv, Math.min(1, dt * (rd.bounces > 0 ? 10 : 3.5)));
       if (rd.t > (rd.launchDur || 0.48) + 0.4 || rd.bounces > 0) rd.fullAv = null;
     }

@@ -158,6 +158,7 @@ export class AllyToss {
     const q = A.ragdoll ? A.ragdoll.q.clone() : new THREE.Quaternion();
     A.tossHeld = false; A.ragdoll = null; A.knockT = 0; A.flip = null; A.landT = 0;
     A.ragBlend = { q, y: A.rig.body.position.y, t: 0, dur: 0.22 }; // rights itself out of the tumble into the tackle
+    A.beginHitRecovery?.(A.ragBlend);
     A.state = 'fly'; A.yaw = yawOf(dir); A.aim.copy(dir); A.vel.copy(dir).multiplyScalar(ALLY_TOSS.throwSpeed);
     A.action = { type: 'tackle', toss: true, t: 0, dur: 99 }; A.tossRT = true; A.invulnT = Math.max(A.invulnT || 0, 0.4);
     A.prevTossPos = A.pos.clone();

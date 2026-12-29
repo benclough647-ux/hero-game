@@ -5,6 +5,12 @@ import { guardCanvas, guarded } from './texguard.js';
 // mid-fight); counts scale down on the Low quality preset.
 const V = new THREE.Vector3(), P = new THREE.Vector3(), Q = new THREE.Quaternion(), E = new THREE.Euler(), S = new THREE.Vector3(), M = new THREE.Matrix4();
 const UP = new THREE.Vector3(0, 1, 0), Z = new THREE.Vector3(0, 0, 1);
+const SQ = new THREE.Quaternion();
+function alignToSurface(normal, origin, position, velocity = null) {
+  if (!normal || !(normal.y < 0.9995)) return;
+  position.sub(origin).applyQuaternion(SQ).add(origin);
+  if (velocity) velocity.applyQuaternion(SQ);
+}
 
 // ---- big soft dust plume: per-particle size + alpha (PointsMaterial can't grow particles) ----
 class Plume {
@@ -141,7 +147,7 @@ export class Destruction {
       this.crater(p, normal, r, kind, depth);
     }
     let wave = 0;
-    if (ground && speed >= CRASH.debrisMin) { wave = this.dustShockwave(p, g); }
+    if (ground && speed >= CRASH.debrisMin) { wave = this.dustShockwave(p, g, normal); }
     this.lastCrash = { speed, pw, kind, dust: N, wave, dustSize: sizeK, dustLife: lifeK * 4.75, debris: deb, craterR: r, craterDepth: depth * r };
     this.crashCount = (this.crashCount || 0) + 1;
     return Math.max(pw, 1e-3);
@@ -149,33 +155,39 @@ export class Destruction {
   crashShake(pw) { return pw ? Math.min(1.3, 0.05 + 0.32 * Math.pow(pw, 0.8)) : 0; }
   dustPlume(p, n, g, kind, N, sizeK, lifeK, velK) {
     const ground = kind === 'ground', spread = 0.3 + 1.2 * g;
+    if (ground && n && n.y < 0.9995) SQ.setFromUnitVectors(UP, n.clone().normalize());
     for (let i = 0; i < N; i++) {
       const a = Math.random() * Math.PI * 2, s = (4 + Math.random() * 14) * velK;
       if (ground) V.set(Math.cos(a) * s, (0.5 + Math.random() * 6) * velK, Math.sin(a) * s); // low rolling ring that rises
       else { V.copy(n).multiplyScalar((3 + Math.random() * 10) * velK); V.x += Math.cos(a) * s * 0.6; V.z += Math.sin(a) * s * 0.6; V.y += (Math.random() - 0.3) * s * 0.6; }
       P.copy(p).addScaledVector(n, 0.3 + Math.random() * spread * 0.6); P.x += (Math.random() - 0.5) * 2 * spread; P.z += (Math.random() - 0.5) * 2 * spread; P.y += Math.random() * spread * 0.6;
       const life = Math.min(CRASH.lifeCap, (3 + Math.random() * 3.5) * lifeK);
+      alignToSurface((ground ? n : null), p, P, V);
       this.plume.emit(P, V, life, 1 + Math.random() * 1.5, (3 + Math.random() * 6) * sizeK, 0.6 + Math.random() * 0.6);
     }
     // a slow column drifting off the wall / out of the crater
     for (let i = 0; i < N * 0.3; i++) { P.copy(p).addScaledVector(n, 0.5 + spread * 0.5); V.copy(n).multiplyScalar((1 + Math.random() * 3) * velK).add(S.set((Math.random() - 0.5) * 2, (2 + Math.random() * 4) * velK, (Math.random() - 0.5) * 2));
+      alignToSurface((ground ? n : null), p, P, V);
       this.plume.emit(P, V, Math.min(CRASH.lifeCap, (5 + Math.random() * 3) * lifeK), 2, (5 + Math.random() * 6) * sizeK, 0.7 + Math.random() * 0.5); }
   }
   // large dust shockwave: a fast ground-hugging ring of dust racing outward from the impact + a billowy burst rolling up around it.
   // Uses the pooled plume particles only (no new meshes / materials), so it stays cheap on Xbox Edge.
-  dustShockwave(p, g) {
+  dustShockwave(p, g, normal = null) {
+    if (normal && normal.y < 0.9995) SQ.setFromUnitVectors(UP, normal.clone().normalize());
     const m = this.mult, R = Math.min(34, 7 + 7.5 * g), sp = Math.min(46, 14 + 9 * g);
     const ring = Math.round(Math.min(120, 44 + 22 * g) * m), burst = Math.round(Math.min(60, 16 + 12 * g) * m);
     for (let i = 0; i < ring; i++) {
       const a = i / ring * Math.PI * 2 + Math.random() * 0.2, v = sp * (0.85 + Math.random() * 0.3);
       V.set(Math.cos(a) * v, 0.6 + Math.random() * 1.6, Math.sin(a) * v);
       P.copy(p); P.x += Math.cos(a) * 0.8; P.z += Math.sin(a) * 0.8; P.y += 0.25 + Math.random() * 0.6;
+      alignToSurface(normal, p, P, V);
       this.plume.emit(P, V, 0.75 + Math.random() * 0.55 + 0.12 * g, 1.4 + 0.4 * g, (3.2 + Math.random() * 2.2) * (0.8 + 0.35 * g), 0.75 + Math.random() * 0.35);
     }
     for (let i = 0; i < burst; i++) { // billows thrown up and out around the impact
       const a = Math.random() * Math.PI * 2, rr = 0.6 + Math.random() * 2.2, v = sp * (0.18 + Math.random() * 0.22);
       V.set(Math.cos(a) * v, 3 + Math.random() * 6 * (0.6 + 0.3 * g), Math.sin(a) * v);
       P.copy(p); P.x += Math.cos(a) * rr; P.z += Math.sin(a) * rr; P.y += 0.4 + Math.random() * 1.2;
+      alignToSurface(normal, p, P, V);
       this.plume.emit(P, V, 1.4 + Math.random() * 1.2 + 0.3 * g, 1.8 + 0.5 * g, (4.5 + Math.random() * 3) * (0.8 + 0.35 * g), 0.7 + Math.random() * 0.4);
     }
     this.shockwaves = (this.shockwaves || 0) + 1; this.lastWave = { R, ring, burst };
@@ -184,7 +196,8 @@ export class Destruction {
   // stomp slam ground impact (Ben t305u/t306u): BROWN dust shockwave 3x larger than any other attack's shockwave.
   // Largest existing attack shockwave: Thrug's full-charge backhand sonic boom, ring 70 * 2.4 = 168 m -> this ring reaches >= 3 * 168 = 504 m.
   // Pooled plume particles only (no new meshes), low drag so the ring races out to its full radius; brown earth tones.
-  stompShockwave(p) {
+  stompShockwave(p, normal = null) {
+    if (normal && normal.y < 0.9995) SQ.setFromUnitVectors(UP, normal.clone().normalize());
     const m = this.mult, R = STOMP_WAVE.radius, life = STOMP_WAVE.life, k = 0.35;
     const dist = R / ((1 - Math.exp(-k * life)) / k); // launch speed so the ring travels ~R over its life
     const ring = Math.round(STOMP_WAVE.ring * (this.lowQ ? 0.6 : 1)), burst = Math.round(STOMP_WAVE.burst * (this.lowQ ? 0.6 : 1)), wall = Math.round(STOMP_WAVE.wall * (this.lowQ ? 0.6 : 1));
@@ -193,6 +206,7 @@ export class Destruction {
       V.set(Math.cos(a) * v, 1 + Math.random() * 3, Math.sin(a) * v);
       P.copy(p); P.x += Math.cos(a) * 1.5; P.z += Math.sin(a) * 1.5; P.y += 0.6 + Math.random() * 1.5;
       const c = BROWN[(Math.random() * BROWN.length) | 0];
+      alignToSurface(normal, p, P, V);
       this.plume.emit(P, V, life * (0.9 + Math.random() * 0.2), 4, 16 + Math.random() * 8, 0.8 + Math.random() * 0.3, c, k);
     }
     for (let i = 0; i < wall; i++) { // second, slightly slower row just behind the front: a thick billowing wall of brown dust
@@ -200,6 +214,7 @@ export class Destruction {
       V.set(Math.cos(a) * v, 2 + Math.random() * 5, Math.sin(a) * v);
       P.copy(p); P.x += Math.cos(a) * 1.2; P.z += Math.sin(a) * 1.2; P.y += 0.8 + Math.random() * 2;
       const c = BROWN[(Math.random() * BROWN.length) | 0];
+      alignToSurface(normal, p, P, V);
       this.plume.emit(P, V, life * (0.85 + Math.random() * 0.25), 5, 18 + Math.random() * 9, 0.75 + Math.random() * 0.3, c, k);
     }
     for (let i = 0; i < burst; i++) { // big brown dust clouds billowing up out of the impact
@@ -207,6 +222,7 @@ export class Destruction {
       V.set(Math.cos(a) * v, 10 + Math.random() * 18, Math.sin(a) * v);
       P.copy(p); P.x += Math.cos(a) * rr; P.z += Math.sin(a) * rr; P.y += 0.5 + Math.random() * 2;
       const c = BROWN[(Math.random() * BROWN.length) | 0];
+      alignToSurface(normal, p, P, V);
       this.plume.emit(P, V, 2.2 + Math.random() * 1.4, 5, 16 + Math.random() * 8, 0.75 + Math.random() * 0.3, c, 0.6);
     }
     this.stompWaves = (this.stompWaves || 0) + 1; this.lastStompWave = { radius: R, ring, wall, burst, launch: Math.round(dist) };
@@ -235,7 +251,10 @@ export class Destruction {
     d.position.copy(p).addScaledVector(n, 0.04); d.quaternion.setFromUnitVectors(Z, n); d.rotateZ(Math.random() * 6.28); d.scale.set(r * 2.3, r * 2.3, 1);
     // ground: flat building-style crash mark only (no raised bowl rim / heaped rubble that blocks the view); the same crack decal as a wall hit
     c.rim.visible = !ground; c.rim.position.copy(p).addScaledVector(n, ground ? 0.0 : 0.02); c.rim.quaternion.setFromUnitVectors(UP, n);
-    if (ground) { d.material.map = this.wallTex; d.position.copy(p); d.position.y += 0.03; }
+    if (ground) {
+      d.material.map = this.wallTex; d.position.copy(p);
+      if (n.y < 0.9995) d.position.addScaledVector(n, 0.03); else d.position.y += 0.03;
+    }
     c.rim.scale.set(r, r * depth, r); // bowl depth grows with the momentum
     // rubble chunks heaped around the rim (and a few in the bowl)
     const t1 = new THREE.Vector3().crossVectors(n, Math.abs(n.y) > 0.9 ? Z : UP).normalize(), t2 = new THREE.Vector3().crossVectors(n, t1);
