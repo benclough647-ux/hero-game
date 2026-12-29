@@ -2298,6 +2298,32 @@ export class Hero {
       if (act.ram) act.ramSpeed = top;
       this.ramHome = null;
       this.vel.copy(dir).multiplyScalar(top);
+    } else if (this.isPlayer && this.key === 'blackFeud' && this.grabbing && act && act.type === 'tackle' && act.mode === 'drive' && !act.ram && !stun) {
+      // Ben t409u: steer Black Feud's neck-carry run like the flying carry, always at his full double-sprint speed.
+      const dir = act.carryDir || (act.carryDir = V(Math.sin(this.yaw), 0, Math.cos(this.yaw)));
+      let yaw = Math.hypot(dir.x, dir.z) > 1e-6 ? Math.atan2(dir.x, dir.z) : this.yaw;
+      const wrap = v => Math.atan2(Math.sin(v), Math.cos(v));
+      let camYaw = null;
+      const cf = cam.flatForward && cam.flatForward.lengthSq() > 1e-8 ? cam.flatForward : cam.forward;
+      if (cf && Math.hypot(cf.x, cf.z) > 1e-8) {
+        camYaw = Math.atan2(cf.x, cf.z);
+        if (!act.steerCam) act.steerCam = { yaw: act.steerStartYaw ?? camYaw, pitch: 0 };
+        yaw += wrap(camYaw - act.steerCam.yaw);
+        act.steerCam.yaw = camYaw;
+      }
+      const mx = THREE.MathUtils.clamp((steerInp.moveX || 0) + (steerInp.arrowX || 0), -1, 1);
+      const my = THREE.MathUtils.clamp((steerInp.moveY || 0) + (steerInp.arrowY || 0), -1, 1);
+      yaw -= mx * 2.4 * dt; // +moveX turns toward screen right
+      if (my > 0.2 && camYaw !== null && Math.abs(mx) < 0.2) {
+        const k = 1 - Math.exp(-dt * 2.0 * Math.min(1, my));
+        yaw += wrap(camYaw - yaw) * k;
+      }
+      dir.set(Math.sin(yaw), 0, Math.cos(yaw));
+      this.aim.copy(dir);
+      const top = this.topGrabRunSpeed();
+      act.carrySpeed = top; act.bfSpd = top;
+      this.vel.x = dir.x * top; this.vel.z = dir.z * top;
+      this.yaw = Math.atan2(dir.x, dir.z);
     } else if ((bf || this.groundOnly) && act && act.type === 'tackle' && !act.ram && !act.pending && !(act.telegraph > 0) && !stun) {
       // Black Feud: the grab lunge and the neck-carry drive are runs along the ground (no flight)
       const pg = this.isPlayer === true && !this.grabbing, spd = this.grabbing ? act.carrySpeed : d.tackleSpeed * (pg ? PLAYER_GRAB.speed : 1);
@@ -2439,6 +2465,7 @@ export class Hero {
     for (let i = 0; i < n; i++) { v.set((Math.random() - 0.5) * s * 2, Math.random() * s * 0.5, (Math.random() - 0.5) * s * 2); this.fx.fire.emit(p, v, 0.4 + Math.random() * 0.5, c0, c1); }
   }
   topTackleSpeed() { return this.mv.flyBoost * SUPER_MULT; }
+  topGrabRunSpeed() { return this.mv.run * SPRINT.mult * (this.def.doubleSprint || 1); }
   flyUpdate(dt, inp, cam) {
     const d = this.mv;
     const dir = V().addScaledVector(cam.forward, inp.moveY).addScaledVector(cam.right, inp.moveX);

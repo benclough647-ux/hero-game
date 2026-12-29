@@ -28,6 +28,8 @@ export class Input {
     const descendKey = (k('KeyC') || k('ControlLeft')) ? 1 : 0;
     const s = {
       moveX: mx, moveY: my,
+      arrowX: (k('ArrowRight') ? 1 : 0) - (k('ArrowLeft') ? 1 : 0),
+      arrowY: (k('ArrowUp') ? 1 : 0) - (k('ArrowDown') ? 1 : 0), // keyboard arrows: additional steering for Black Feud's grab run
       lookX: this.mouseDX * 0.0025 + ax(2) * 3.2 * dt,
       lookY: this.mouseDY * 0.0025 + ax(3) * 2.4 * dt,
       rsX: gp ? (gp.axes[2] || 0) : 0, // raw right-stick X (locked on: flick left / right = switch villain)

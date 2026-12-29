@@ -1257,6 +1257,13 @@ export class Combat {
         if (isP) {
           this.dropTackleLock();
           if (!a.def.noFly && !a.groundOnly) this.initTackleSteering(a, act);
+          else if (a.key === 'blackFeud') {
+            const top = a.topGrabRunSpeed();
+            act.carrySpeed = top; act.bfSpd = top;
+            const fwd = this.cam?.forward || this.camFwd;
+            if (fwd && Math.hypot(fwd.x, fwd.z) > 1e-8) act.steerStartYaw = Math.atan2(fwd.x, fwd.z);
+            a.vel.copy(dir).multiplyScalar(top);
+          }
         }
         this.fx.shockwaveOriented?.(this.chest(a, V()).addScaledVector(dir, -0.6), dir, a.def.style === 'fire' ? 0xff8a30 : 0xe8e2d0, 14, 0.45, 0.7);
         if (a.def.style === 'fire') a.fireBurst(a.pos, 60, 16); else this.burst(this.chest(a, V()), a, 30, 10);
