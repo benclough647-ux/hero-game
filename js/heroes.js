@@ -1227,8 +1227,8 @@ export class Hero {
     rot('spine', 7 + flex * 0.4, 0, 0);
     rot('chest', 8 + flex * 0.4, 0, 0);
     rot('upper_chest', 8, 0, 0);
-    rot('neck', -9, 0, 0);
-    rot('head', -13, 0, 0);
+    rot('neck', -6, 0, 0);
+    rot('head', -8, 0, 0);
 
     // Keep the cape hanging naturally instead of flaring back with the forward torso lean.
     for (const c of _thCapes) rot(c, -19, 0, 0);
