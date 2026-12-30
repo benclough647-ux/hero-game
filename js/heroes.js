@@ -2889,6 +2889,19 @@ export class Hero {
       }
       else d.copy(back);
     }
+    // Ben t417u: hovering Temper Tiger's hand propulsion fires straight down to hold him up.
+    // Hands only (indices 0, 1); follows the existing hover blend, including its fade into flight or combat.
+    const hoverJet = this.key === 'tiger' && this.state === 'fly' && !this.ragdoll && !this.superSpeed ? (this.tigerHoverW || 0) : 0;
+    if (hoverJet > 0) {
+      for (let i = 0; i < 2; i++) {
+        const d = dirs[i];
+        if (hoverJet >= 1) d.set(0, -1, 0);
+        else {
+          d.set(d.x * (1 - hoverJet), d.y * (1 - hoverJet) - hoverJet, d.z * (1 - hoverJet));
+          if (d.lengthSq() < 1e-8) d.set(1, 0, 0); else d.normalize(); // guard against exactly opposing directions
+        }
+      }
+    }
     // hand thrusters come out of the palm marker when the hand is open (fist position when clenched), updated every frame
     // after the mixer + procedural layers (fireFx runs after animateSkin)
     if (src && this.anim?.hand) for (const sd of ['R', 'L']) { const S = this.anim.hand.sides[sd]; S.jet.position.lerpVectors(S.fistPos, S.palmPos, Math.min(1, (this.handOpen || 0) * 1.25)); }
@@ -2940,13 +2953,17 @@ export class Hero {
       // embers: a few long-lived sparks shed from the plume
       if (Math.random() < dt * (3 + 14 * I) * foot) {
         w.copy(_jp).addScaledVector(d, Math.random() * 0.6 * (0.55 + 3.1 * I));
-        v.copy(d).multiplyScalar(4 + 6 * Math.random()).add(_jv.set((Math.random() - .5) * 6, 1 + Math.random() * 4, (Math.random() - .5) * 6)).addScaledVector(this.vel, 0.9);
+        v.copy(d).multiplyScalar(4 + 6 * Math.random()).add(_jv.set((Math.random() - .5) * 6, 1 + Math.random() * 4, (Math.random() - .5) * 6));
+        if (hoverJet > 0 && k < 2) v.lerp(_jv.set(0, -Math.max(4, v.length()), 0), hoverJet);
+        v.addScaledVector(this.vel, 0.9);
         this.fx.spark.emit(w, v, 0.5 + Math.random() * 0.6, _jc[4], _jc[5]);
       }
       // heat shimmer: faint dim haze rising off the plume (no smoke)
       if (low > 0.5 && Math.random() < dt * (2 + 10 * I)) {
         w.copy(_jp).addScaledVector(d, (0.3 + Math.random()) * (0.55 + 3.1 * I) * 0.6);
-        fx.emit(w, v.set((Math.random() - .5) * 2, 2 + Math.random() * 3, (Math.random() - .5) * 2).addScaledVector(this.vel, 0.7), 0.4 + Math.random() * 0.4, _jc[6], _jc[7]);
+        v.set((Math.random() - .5) * 2, 2 + Math.random() * 3, (Math.random() - .5) * 2);
+        if (hoverJet > 0 && k < 2) v.lerp(_jv.set(0, -Math.max(4, v.length()), 0), hoverJet);
+        fx.emit(w, v.addScaledVector(this.vel, 0.7), 0.4 + Math.random() * 0.4, _jc[6], _jc[7]);
       }
     }
   }
