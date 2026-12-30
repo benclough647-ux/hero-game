@@ -1165,6 +1165,7 @@ export class Hero {
     if (this.headbutt) this.headbuttPose(dt, false);
     if (this.slammedBy || rd?.headbuttVisual) this.headbuttVictimPose();
     if (this.key === 'tiger') this.tigerHoverPose(dt);
+    this.braceTackledLimbs();
     for (const e of BQ) e.last.copy(e.b.quaternion); // what we left in each bone (compared after the next mixer update)
     // LOD: swap to the decimated meshes (same skeleton) when the camera is far
     if (A.lod1.length) {
@@ -1589,8 +1590,18 @@ export class Hero {
       c.b.quaternion.multiply(_rq.setFromAxisAngle(_rt.set(1, 0, 0), a));
     }
   }
+  // Ben t413u: only the victim being driven by a flying tackle or Black Feud's grab run braces their limbs.
+  // Original spring state is retained so releasing into a ragdoll keeps the existing knockback reaction.
+  tackleBrace() {
+    const g = this.grabbedBy, ga = g && g.action;
+    if (this.ragdoll || this.ko || !ga || ga.type !== 'tackle' || ga.mode !== 'drive' ||
+        this.faceSlamPitch !== undefined || this.slammedBy || this.legGrabbedBy) return 0;
+    const w = g.def.noFly ? (this.dangleW || 0) : (this.tackledW || 0);
+    return w * w * (3 - 2 * w);
+  }
   ragdollJoints(dt, R) {
     const rd = this.ragdoll, root = this.rig.root, hr = this.hitReact;
+    const brace = this.tackleBrace();
     if (!rd && this.hitRecovery) {
       // Fade out the existing spring offsets without injecting new airflow forces into the recovery flip.
       if (R.active) for (const j of R.joints) {
@@ -1669,7 +1680,11 @@ export class Hero {
       if (controlled && !rd && !j.cloth && (j.name === 'spine' || j.name === 'chest' || j.name === 'upper_chest' || j.name === 'neck' || j.name === 'head') && j.th.lengthSq() > 0.10 * 0.10) {
         j.th.setLength(0.10); j.w.multiplyScalar(0.5);
       }
-      const ang = j.th.length() * R.w;
+      let ang = j.th.length() * R.w;
+      if (brace > 0 && this.grabbedBy.def.noFly && !j.cloth && (j.name.startsWith('upper_arm') || j.name.startsWith('forearm') || j.name.startsWith('thigh') || j.name.startsWith('shin'))) {
+        // Hold the limbs close to the carried pose, retaining 30% of the airflow flutter and steering sway.
+        ang *= 1 - 0.7 * brace;
+      }
       if (ang > 1e-5) j.bone.quaternion.multiply(_rq.setFromAxisAngle(_rt.copy(j.th).divideScalar(j.th.length()), ang));
     }
   }
@@ -1782,7 +1797,8 @@ export class Hero {
     this.rig.root.updateMatrixWorld(true);
     const spinOut = gm === 'spin' ? Math.min(1.2, Math.abs(g.action.spinRate || 0) * 0.08) : 0;
     const Fv = F, out = _c4.copy(Fv).multiplyScalar(-spinOut); // legs fly outward while being spun
-    const sw = Math.sin(t * 2.4) * 0.12, sw2 = Math.sin(t * 2.4 + 1.3) * 0.12, cl = Math.sin(t * 9) * 0.12;
+    const sway = this.tackleBrace() > 0 && g?.def.noFly ? 0.3 : 1;
+    const sw = Math.sin(t * 2.4) * 0.12 * sway, sw2 = Math.sin(t * 2.4 + 1.3) * 0.12 * sway, cl = Math.sin(t * 9) * 0.12 * sway;
     for (const [side, k] of [['L', -1], ['R', 1]]) {
       const so = _c1.copy(Rt).multiplyScalar(k); // outward on this side
       this.aimBone(B('upper_arm.' + side), _c2.copy(Fv).multiplyScalar(0.6).addScaledVector(U, 0.45 + cl * k).addScaledVector(so, 0.35), w);
@@ -1874,7 +1890,7 @@ export class Hero {
   }
   // Shared crunched C-curve + forward-bowed head + forward-trailing limbs equilibrium pose
   // F = direction toward impact/attacker (opposite to backward propulsion), U = torso plane up, Rt = F x U
-  applyCrunchedTrailPose(B, F, U, Rt, e, seed = 0, loose = true) {
+  applyCrunchedTrailPose(B, F, U, Rt, e, seed = 0, loose = true, braced = false) {
     const t = this.t;
     const fl = Math.sin(t * 9.2 + seed) * 0.08, fl2 = Math.sin(t * 7.8 + seed + 2.1) * 0.08;
     if (loose && !this.ragdoll && !this.hitRecovery && this.hitReact?.w > 0) {
@@ -1901,7 +1917,7 @@ export class Hero {
     const asym = Math.sin(seed) * 0.16;
     const armW = loose ? e * 0.94 : e, foreW = loose ? e * 0.91 : e, legW = loose ? e * 0.93 : e, shinW = loose ? e * 0.91 : e;
     for (const [side, k] of [['L', -1], ['R', 1]]) {
-      const so = _c4.copy(Rt).multiplyScalar(k), f = k < 0 ? fl : fl2, a = k < 0 ? asym : -asym;
+      const so = _c4.copy(Rt).multiplyScalar(k), f = (k < 0 ? fl : fl2) * (braced ? 0.3 : 1), a = k < 0 ? asym : -asym;
       this.aimBone(B('upper_arm.' + side), _c1.copy(F).multiplyScalar(0.92).addScaledVector(so, 0.44 + a * 0.35).addScaledVector(U, 0.18 + f + a * 0.38), armW);
       this.aimBone(B('forearm.' + side), _c1.copy(F).multiplyScalar(0.97).addScaledVector(so, 0.38 + a * 0.30).addScaledVector(U, 0.12 + f * 0.85 + a * 0.30), foreW);
       this.aimBone(B('hand.' + side), _c1.copy(F).multiplyScalar(0.99).addScaledVector(so, 0.22), foreW * 0.82);
@@ -1983,7 +1999,26 @@ export class Hero {
     const e = w * w * (3 - 2 * w), B = A.B;
     this.rig.root.updateMatrixWorld(true);
     const F = _cf.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)), Rt = _cr.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)), U = _cu.set(0, 1, 0);
-    this.applyCrunchedTrailPose(B, F, U, Rt, e, 0.7, false);
+    this.applyCrunchedTrailPose(B, F, U, Rt, e, 0.7, false, on);
+  }
+  // Final limb-only brace: reduce both flutter and the sway carried through the victim's torso during turns.
+  // Spring simulation itself is unchanged, preserving the original reaction when the victim is released.
+  braceTackledLimbs() {
+    if (!this.grabbedBy || this.grabbedBy.def.noFly) return;
+    const brace = this.tackleBrace();
+    if (brace <= 0) return;
+    const B = this.anim.B, t = this.t, seed = 0.7;
+    this.rig.root.updateMatrixWorld(true);
+    const F = _cf.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)), Rt = _cr.set(-Math.cos(this.yaw), 0, Math.sin(this.yaw)), U = _cu.set(0, 1, 0);
+    const fl = Math.sin(t * 9.2 + seed) * 0.08 * 0.3, fl2 = Math.sin(t * 7.8 + seed + 2.1) * 0.08 * 0.3;
+    const asym = Math.sin(seed) * 0.16, w = 0.7 * brace;
+    for (const [side, k] of [['L', -1], ['R', 1]]) {
+      const so = _c4.copy(Rt).multiplyScalar(k), f = k < 0 ? fl : fl2, a = k < 0 ? asym : -asym;
+      this.aimBone(B('upper_arm.' + side), _c1.copy(F).multiplyScalar(0.92).addScaledVector(so, 0.44 + a * 0.35).addScaledVector(U, 0.18 + f + a * 0.38), w);
+      this.aimBone(B('forearm.' + side), _c1.copy(F).multiplyScalar(0.97).addScaledVector(so, 0.38 + a * 0.30).addScaledVector(U, 0.12 + f * 0.85 + a * 0.30), w);
+      this.aimBone(B('thigh.' + side), _c1.copy(F).multiplyScalar(0.80).addScaledVector(U, -0.58 + f + a * 0.4).addScaledVector(so, 0.20 + a * 0.2), w);
+      this.aimBone(B('shin.' + side), _c1.copy(F).multiplyScalar(0.83).addScaledVector(U, -0.54 + f * 0.85 + a * 0.35).addScaledVector(so, 0.16), w);
+    }
   }
   // ---- flying tackler arm wrap (Ben t358u): the attacker's arms come in closer and wrap round the victim's sides ----
   // Only the flying drive / ram carry (not the hold, choke, leg grab, stomp, or Black Feud's grounded neck carry).
