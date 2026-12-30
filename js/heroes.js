@@ -1166,6 +1166,7 @@ export class Hero {
     if (this.slammedBy || rd?.headbuttVisual) this.headbuttVictimPose();
     if (this.key === 'tiger') this.tigerHoverPose(dt);
     this.braceTackledLimbs();
+    this.archTackledTorso();
     for (const e of BQ) e.last.copy(e.b.quaternion); // what we left in each bone (compared after the next mixer update)
     // LOD: swap to the decimated meshes (same skeleton) when the camera is far
     if (A.lod1.length) {
@@ -2019,6 +2020,73 @@ export class Hero {
       this.aimBone(B('thigh.' + side), _c1.copy(F).multiplyScalar(0.80).addScaledVector(U, -0.58 + f + a * 0.4).addScaledVector(so, 0.20 + a * 0.2), w);
       this.aimBone(B('shin.' + side), _c1.copy(F).multiplyScalar(0.83).addScaledVector(U, -0.54 + f * 0.85 + a * 0.35).addScaledVector(so, 0.16), w);
     }
+  }
+  // Ben t416u: fold the victim's midsection around the flying tackler's shoulder.
+  // Preserve the approved limb directions and leave both characters' gameplay positions unchanged.
+  archTackledTorso() {
+    const g = this.grabbedBy;
+    if (!g || g.def.noFly || this.headbutt) return;
+    const w = this.tackleBrace();
+    if (w <= 0) return;
+    const B = this.anim.B, G = g.anim?.B;
+    const hips = B('hips'), spine = B('spine'), chest = B('chest'), upper = B('upper_chest');
+    if (!hips || !spine || !chest || !upper || !G) return;
+    const sL = G('upper_arm.L'), sR = G('upper_arm.R');
+    if (!sL || !sR) return;
+
+    const T = this._tackleArch || (this._tackleArch = {
+      shoulder: new THREE.Vector3(), belly: new THREE.Vector3(), target: new THREE.Vector3(),
+      delta: new THREE.Vector3(), dir: new THREE.Vector3(), parent: new THREE.Quaternion(),
+      limbs: ['upper_arm.L', 'forearm.L', 'hand.L', 'upper_arm.R', 'forearm.R', 'hand.R',
+        'thigh.L', 'shin.L', 'foot.L', 'thigh.R', 'shin.R', 'foot.R']
+        .map(n => ({ b: B(n), q: new THREE.Quaternion() })).filter(x => x.b)
+    });
+    this.rig.root.updateMatrixWorld(true);
+    g.rig.root.updateMatrixWorld(true);
+    for (const l of T.limbs) l.b.getWorldQuaternion(l.q);
+
+    const F = _cf.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)), U = _cu.set(0, 1, 0);
+    // Lower back leads away from the tackler to the belly; the upper body curls back over the shoulder.
+    const bend = (bone, forward, up) => this.aimBone(bone, T.dir.copy(F).multiplyScalar(forward).addScaledVector(U, up), w);
+    bend(hips, -0.45, 0.89);
+    bend(spine, -0.30, 0.95);
+    bend(chest, 0.42, 0.91);
+    if (g.key === 'tiger') {
+      // Temper Tiger flies with his head higher; keep the victim's upper body in front of his muzzle.
+      bend(upper, 0.62, 0.78);
+      bend(B('neck'), 0.65, 0.76);
+      bend(B('head'), 0.60, 0.80);
+    } else {
+      bend(upper, 0.91, 0.41);
+      bend(B('neck'), 0.98, 0.20);
+      bend(B('head'), 0.98, 0.18);
+    }
+
+    // Restore the exact approved arm and leg orientation after bending the torso.
+    for (const l of T.limbs) {
+      l.b.parent.getWorldQuaternion(T.parent);
+      l.b.quaternion.copy(T.parent.invert().multiply(l.q));
+      l.b.updateMatrixWorld(true);
+    }
+
+    // Visual-only alignment. Animate resets the root to the gameplay position on the next frame.
+    sL.getWorldPosition(T.shoulder);
+    T.shoulder.add(sR.getWorldPosition(T.dir)).multiplyScalar(0.5);
+    T.shoulder.add(g.pos).sub(g.rig.root.position);
+    const k = (g.def.height || 1.83) / 1.83, vk = (this.def.height || 1.83) / 1.83;
+    spine.getWorldPosition(T.belly);
+    T.belly.lerp(chest.getWorldPosition(T.dir), 0.65);
+    T.target.copy(T.shoulder).addScaledVector(F, -(0.23 * k + 0.19 * vk + (g.key === 'tiger' ? 0.08 : 0)));
+    T.delta.subVectors(T.target, T.belly);
+    // Keep the existing lateral position; only align height and forward contact.
+    const RtX = -Math.cos(this.yaw), RtZ = Math.sin(this.yaw);
+    const lateral = T.delta.x * RtX + T.delta.z * RtZ;
+    T.delta.x -= lateral * RtX; T.delta.z -= lateral * RtZ;
+    T.delta.x = THREE.MathUtils.clamp(T.delta.x, -0.6, 0.6);
+    T.delta.z = THREE.MathUtils.clamp(T.delta.z, -0.6, 0.6);
+    T.delta.y = THREE.MathUtils.clamp(T.delta.y, -0.25, 0.65);
+    this.rig.root.position.copy(this.pos).addScaledVector(T.delta, w);
+    this.rig.root.updateMatrixWorld(true);
   }
   // ---- flying tackler arm wrap (Ben t358u): the attacker's arms come in closer and wrap round the victim's sides ----
   // Only the flying drive / ram carry (not the hold, choke, leg grab, stomp, or Black Feud's grounded neck carry).
