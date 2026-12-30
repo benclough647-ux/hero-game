@@ -358,7 +358,8 @@ export class Combat {
   }
   updateLock(dt, P, enemies, inp) {
     if (enemies && !Array.isArray(enemies)) enemies = [enemies]; if (enemies) this.enemies = enemies;
-    const playerTackle = !!P && P.action?.type === 'tackle';
+    // The grab lunge, hold and grab follow-ups share the 'tackle' action; only an actual tackle carry clears lock-on.
+    const playerTackle = !!P && P.action?.type === 'tackle' && P.action.mode === 'drive';
     if (playerTackle && (this.lockOn || this.lockTgt)) this.dropTackleLock();
     if (inp && inp.lockPressed && !playerTackle) {
       if (this.lockOn) { this.setLock(false); this.hud?.say('Lock off'); }
@@ -498,7 +499,6 @@ export class Combat {
     if (move === 'tackle' && (h.def.noFly || h.groundOnly)) { h.aim.y = 0; if (h.aim.lengthSq() < 1e-6) h.aim.set(Math.sin(h.yaw), 0, Math.cos(h.yaw)); h.aim.normalize(); } // Black Feud: the grab lunge runs along the ground
     h.action = { type: move, kind, t: 0, dur: MOVES[move].dur, done: false, target };
     if (move === 'punch') h.selectPunchSide?.(h.action);
-    if (move === 'tackle' && (h === this.player || h.isPlayer)) this.dropTackleLock();
     h.cd[move] = MOVES[move].cd * (this.isEnemyThrug(h) ? 1 / C_ENEMY_SPD.mul : 1) * (this.isAllyAI(h) ? ALLY_ATK.delayMul : 1); // enemy Thrug: 2x attack speed; the AI ally recovers twice as fast as an enemy
     if (move === 'blast' && (h.def.style === 'clean' || h.def.style === 'fire' || h.def.lightning)) { Object.assign(h.action, { beam: true, dur: 99, onT: 0, hitT: 0, dmgAcc: 0 }); h.cd.blast = 0; }
     const villainAtk = h !== this.player && !!h.def.villain && !h.playable && (kind === 'punch' || kind === 'grab' || kind === 'tackle');
