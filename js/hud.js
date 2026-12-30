@@ -152,7 +152,7 @@ export class HUD {
   }
   clearMomentum(resetCounts = false) {
     if (!this.mcEl) return;
-    if (resetCounts && this.momentumTarget) { this.momentumTarget.momentumHits = 0; this.momentumTarget.momentumTier = 0; }
+    if (resetCounts && this.momentumTarget) { this.momentumTarget.momentumHits = 0; this.momentumTarget.momentumTier = 0; this.momentumTarget.momentumFireX3 = false; }
     this.momentumTier = 0; this.momentumT = 0; this.momentumTarget = null; this.momentumOwner = null;
     this.mcEl.style.display = 'none'; this.mcEl.style.opacity = '0'; this.mcOpacity = 0;
     this.mcEl.classList.remove('max');

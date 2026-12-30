@@ -2437,11 +2437,12 @@ export class Hero {
     this.vel.y = 70; this.vel.x *= 0.5; this.vel.z *= 0.5;
     if (nearGround) { const g = this.pos.clone(); g.y -= Math.min(this.pos.y, 3); this.fx.shockwave(g, 0xe8e2d0, 30); this.fx.dustBurst(g, 120, 35); }
   }
-  startFly() { this.state = 'fly'; this.fromJump = false; if (this.def.style === 'fire') this.fireBurst(this.pos, 40, 10); }
+  startFly() { this.freeFallT = 0; this.state = 'fly'; this.fromJump = false; if (this.def.style === 'fire') this.fireBurst(this.pos, 40, 10); }
   land(city = null) { // superhero 'boom' landing: plant on the spot (no slide / run-out steps), impact scaled by momentum
     const impact = Math.max(0, -this.vel.y), hs = Math.hypot(this.vel.x, this.vel.z), wasFly = this.state === 'fly'; this.state = 'ground';
     const preMul = this.momentumMul || 1, preReentry = this.reentry || 0;
-    this.reentry = 0; this.momentumMul = 1; this.momentumHits = 0; this.fx?.clearReentry?.(this);
+    const preFire = !this.disposed && !this.parked && (!!this.momentumFireX3 || (!wasFly && (this.freeFallT || 0) >= 3 - 1e-6));
+    this.reentry = 0; this.momentumMul = 1; this.momentumHits = 0; this.momentumFireX3 = false; this.freeFallT = 0; this.fx?.clearReentry?.(this);
     const sp = Math.hypot(impact, hs * 0.5), mom = momentumSpeed(sp, this.def.mass);
     this.landSquash = Math.max(0.72, 1 - Math.min(0.28, impact / 90)); this.leapStretch = 1;
     this.sprintT = 0; this.charge = 0;
@@ -2458,7 +2459,8 @@ export class Hero {
     if (mom > 14) this.fx.shockwaveSurface(g, surfaceN, fallDustScale > 1 ? 0xe8e2d0 : this.def.style === 'fire' ? 0xff7020 : 0xe8e2d0, fallDustScale * Math.min(46, 4 + mom * 0.32)); // impact ring
     const pw = this.fx.crash(g, surfaceN.clone(), mom, 'ground', fallDustScale); // dust + debris + crater, all scaled continuously
     if (pw) Hero.onCrash?.(g, this.fx.crashShake(pw));
-    if (!wasFly && impact > 100) Hero.onHardFall?.(this, impact, preMul, preReentry);
+    if (!wasFly && impact > 100) Hero.onHardFall?.(this, impact, preMul, preReentry, preFire);
+    else if (preFire && impact > 0) Hero.onLandingFire?.(this, impact);
   }
   fireBurst(p, n, s) {
     const v = V(), c0 = new THREE.Color(5, 3, 0.9), c1 = new THREE.Color(3, 0.35, 0.04);

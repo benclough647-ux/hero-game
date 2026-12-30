@@ -432,13 +432,16 @@ export class Effects {
       if (!owner || r.owner === owner) { r.group.visible = false; r.owner = null; r.active = false; }
     }
   }
-  reentryImpact(pos, normal, intensity = 1) {
+  reentryImpact(pos, normal, intensity = 1, fire = true, rings = true) {
     const k = Math.max(0.4, Math.min(1.4, intensity));
     const n = normal && normal.lengthSq() > 1e-6 ? normal.clone().normalize() : UP.clone();
-    // Re-entry fire and sparks stay fiery; the impact rings remain dusty white and expand to twice the size.
-    this.shockwaveOriented(pos.clone().addScaledVector(n, 0.35), n, 0xe8e2d0, 2 * (42 + 34 * k), 0.65, 0.9);
-    if (n.y >= 0.9995) this.shockwave(pos.clone().setY(Math.max(0.15, pos.y)), 0xd8d0c0, 2 * (34 + 28 * k));
-    else this.shockwaveSurface(pos, n, 0xd8d0c0, 2 * (34 + 28 * k));
+    // Momentum fire is gated by combat; the impact rings remain dusty white and expand to twice the size.
+    if (rings) {
+      this.shockwaveOriented(pos.clone().addScaledVector(n, 0.35), n, 0xe8e2d0, 2 * (42 + 34 * k), 0.65, 0.9);
+      if (n.y >= 0.9995) this.shockwave(pos.clone().setY(Math.max(0.15, pos.y)), 0xd8d0c0, 2 * (34 + 28 * k));
+      else this.shockwaveSurface(pos, n, 0xd8d0c0, 2 * (34 + 28 * k));
+    }
+    if (!fire) return;
     this.flash(pos, 0xff7218, 125 * k, 0.42);
     const nF = Math.round(90 * k), nE = Math.round(60 * k);
     for (let i = 0; i < nF; i++) {

@@ -24,6 +24,7 @@ export const MOMENTUM = {
   alignDot: 0.25,                  // min dot(curVelDir, hitDir) to stack directional momentum
   minCurSpeed: 8,                  // min existing speed (m/s) to count as moving for stacking
   maxMul: 3.0,                     // max damage multiplier at maxSpeed (1.0x -> 3.0x)
+  freeFallTime: 3.0,               // seconds of continuous downward free fall before momentum fire ignites
   stompRamp: 3.0,                 // seconds for a grab stomp to reach full re-entry fire
   maxTier: 3,                      // player HUD callout: X1, X2, X3
   mulStart: 50,                    // speed (m/s) above which momentumMul starts scaling above 1.0x
@@ -296,7 +297,8 @@ export class Combat {
     this.lockOn = false; this.lockLostT = 0; this.lockPop = 0; this.reticle = makeReticle(); scene.add(this.reticle);
     // faint yellow attack telegraph (glow on the villain; HUD draws a soft screen-edge tint). Xbox-safe: no post-processing.
     this.warnGlow = makeWarnGlow(); scene.add(this.warnGlow); this.warn = null; this.VILLAIN_ATK = VILLAIN_ATK; this.ALLY_ATK = ALLY_ATK; this.ALLY_AI = ALLY_AI; this.VILLAIN_AI = VILLAIN_AI; this.TORNADO = TORNADO; this.COUNTER = COUNTER; this.C_RECOVER = C_RECOVER; this.C_GRAB_COUNTER = C_GRAB_COUNTER; this.C_ENEMY_DMG = C_ENEMY_DMG; this.C_ENEMY_KB = C_ENEMY_KB; this.FINISHER = FINISHER; this.BACKHAND = BACKHAND; this.MOMENTUM = MOMENTUM;
-    Hero.onHardFall = (h, impact, preMul, preReentry) => this.handleHardFall(h, impact, preMul, preReentry);
+    Hero.onHardFall = (h, impact, preMul, preReentry, fire) => this.handleHardFall(h, impact, preMul, preReentry, fire);
+    Hero.onLandingFire = (h, impact) => this.fx.reentryImpact?.(h.pos.clone(), surfaceNormalAt(this.city, h.pos), Math.max(0.4, reentryForSpeed(impact)), true, false);
     Hero.crashDustScale = (h, into, hardFall = false, preReentry = 0, impact = 0) => (hardFall ? Math.max(preReentry || 0, reentryForSpeed(impact)) > 0.05 : Math.max(h.reentry || 0, reentryForSpeed(into)) > 0.1) ? 2 : 1;
   }
   chooseAttack(r) { return chooseVillainAttack(r); }
@@ -676,14 +678,15 @@ export class Combat {
       target.momentumHits = Math.min(MOMENTUM.maxTier, (target.momentumHits || 0) + 1);
     } else {
       target.vel.copy(hd).multiplyScalar(imp);
-      target.momentumHits = 0;
+      target.momentumHits = 0; target.momentumFireX3 = false;
     }
     const finalSpd = target.vel.length();
     target.momentumMul = momentumMulForSpeed(finalSpd);
     if (stacked && attacker && attacker === this.player && target !== this.player && target !== this.ally) {
       target.momentumTier = Math.max(1, Math.min(MOMENTUM.maxTier, target.momentumHits));
+      target.momentumFireX3 = target.momentumTier === 3;
       this.hud?.showMomentum?.(target.momentumTier, target, attacker);
-    } else if (!stacked) target.momentumTier = 0;
+    } else if (!stacked) { target.momentumTier = 0; target.momentumFireX3 = false; }
     target.reentry = Math.max(target.reentry || 0, reentryForSpeed(finalSpd));
     if (ragdoll || target.ko) this.startRagdoll(target, spin);
     else {
@@ -738,12 +741,12 @@ export class Combat {
   }
 
   // ---------- grab / building smash ----------
-  releaseGrab(att) { this.clearStompReentry(att); this.clearStompReentry(att.grabbing); const v = att.grabbing; if (v) { v.grabbedBy = null; v.faceSlamPitch = undefined; } att.grabbing = null; att.slamLean = 0; att.slamSpeed = 0; if (att.action?.type === 'tackle') att.action.t = att.action.dur; }
+  releaseGrab(att) { this.clearStompReentry(att); if (att.grabbing) att.grabbing.heldFireX3 = false; this.clearStompReentry(att.grabbing); const v = att.grabbing; if (v) { v.grabbedBy = null; v.faceSlamPitch = undefined; } att.grabbing = null; att.slamLean = 0; att.slamSpeed = 0; if (att.action?.type === 'tackle') att.action.t = att.action.dur; }
   smash(att, victim, normal, hitPoint, speed) {
     const mm = Math.max(victim.momentumMul || 1, momentumMulForSpeed(speed));
     const re = Math.max(victim.reentry || 0, reentryForSpeed(speed));
     const dmg = this.damage(victim, (6 + 0.36 * speed) * mm, att, 'building', { speed, momentumMul: mm, reentry: re });
-    if (re > 0.1) this.fx.reentryImpact?.(hitPoint, normal, re);
+    this.momentumImpact(hitPoint, normal, re, 0.1, this.momentumFireActive(victim) || !!(victim.grabbedBy === att && victim.heldFireX3) || this.momentumFireActive(att));
     const cpw = this.fx.crash(hitPoint.clone().setY(Math.max(0.5, hitPoint.y - 0.6)), normal, mom(speed, victim), 'wall', re > 0.1 ? 2 : 1);
     const pw = clamp(speed / 100, 0.4, 3);
     this.fx.impact(hitPoint, normal, pw, false);
@@ -863,23 +866,45 @@ export class Combat {
     h.rig.root.updateMatrixWorld(true);
     return body.getWorldPosition(out);
   }
+  momentumFireActive(h) {
+    if (!h || h.disposed || h.parked) return false;
+    if (h.stompFX) {
+      const S = h.stompFX;
+      return this.stompReentryActive(S) && S.t >= SLAM.windup
+        && (!!S.fireX3 || (h.freeFallT || 0) >= MOMENTUM.freeFallTime - 1e-6);
+    }
+    return !!h.momentumFireX3 || (h.freeFallT || 0) >= MOMENTUM.freeFallTime - 1e-6;
+  }
+  momentumImpact(pos, normal, re, threshold, fire) {
+    if (re > threshold) this.fx.reentryImpact?.(pos, normal, re, !!fire);
+    else if (fire) this.fx.reentryImpact?.(pos, normal, 1, true, false); // fire only; preserve the original shockwave thresholds
+  }
   updateMomentumFX(dt, h) {
     if (!h) return;
+    const step = Math.max(0, dt || 0);
     if (h.stompFX) {
       const S = h.stompFX;
       if (!this.stompReentryActive(S)) { this.clearStompReentry(h); return; }
       const heat = S.heat || 0;
       h.reentry = heat;
+      // The stomp is kinematic (both velocities are zero), so use its dive phase.
+      if (S.t >= SLAM.windup) h.freeFallT = (h.freeFallT || 0) + Math.min(step, Math.max(0, S.t - SLAM.windup));
+      else h.freeFallT = 0;
       stompDir.set(S.F.x * SLAM.angle, -1, S.F.z * SLAM.angle).normalize().multiplyScalar(Math.max(1, S.v));
-      this.fx.setReentry?.(h, this.reentryCenter(h, t5), stompDir, heat, dt);
+      this.fx.setReentry?.(h, this.reentryCenter(h, t5), stompDir, this.momentumFireActive(h) ? 1 : 0, dt);
       return;
     }
     const eligible = !h.disposed && !h.parked && !h.grabbedBy && !h.legGrabbedBy && !h.slammedBy && !h.tossHeld
       && ((!!h.ragdoll && !(h.ragdoll.getUp > 0)) || h.state === 'air');
+    const airborne = h.ragdoll ? !(h.ragdoll.getUp > 0) && !(h.ragdoll.onGround) : h.state === 'air';
+    const falling = eligible && airborne && Number.isFinite(h.vel.y) && h.vel.y < 0;
+    if (falling) h.freeFallT = (h.freeFallT || 0) + step;
+    else h.freeFallT = 0;
     if (!eligible) {
+      h.momentumFireX3 = false;
+      this.fx.clearReentry?.(h);
       if (h.reentry || (h.momentumMul && h.momentumMul !== 1) || h.momentumHits) {
         h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0;
-        this.fx.clearReentry?.(h);
       }
       return;
     }
@@ -891,15 +916,16 @@ export class Combat {
     let next = cur + (tgt - cur) * Math.min(1, dt * rate);
     if (next < 0.01 && tgt === 0) next = 0;
     h.reentry = next;
-    this.fx.setReentry?.(h, this.reentryCenter(h, t5), h.vel, next, dt);
+    this.fx.setReentry?.(h, this.reentryCenter(h, t5), h.vel, this.momentumFireActive(h) ? 1 : 0, dt);
   }
-  handleHardFall(h, impact, preMul = 1, preReentry = 0) {
+  handleHardFall(h, impact, preMul = 1, preReentry = 0, fire = false) {
     if (!h || h.ko || h.disposed) return;
     const mm = Math.max(preMul || 1, momentumMulForSpeed(impact));
     const re = Math.max(preReentry || 0, reentryForSpeed(impact));
     this.damage(h, 0.15 * impact * mm, null, 'ground', { speed: impact, momentumMul: mm, reentry: re });
+    if (re <= 0.05 && fire) this.momentumImpact(h.pos.clone(), surfaceNormalAt(this.city, h.pos), re, 0.05, true);
     if (re > 0.05) {
-      this.fx.reentryImpact?.(h.pos.clone(), surfaceNormalAt(this.city, h.pos), re);
+      this.momentumImpact(h.pos.clone(), surfaceNormalAt(this.city, h.pos), re, 0.05, fire);
       this.shakeNear(h.pos, 0.75 + 0.65 * re);
     }
   }
@@ -1103,7 +1129,7 @@ export class Combat {
       if (!P.def.noFly && !P.groundOnly) this.initTackleSteering(P, P.action);
     }
     if (v.ragdoll) { v.ragBlend = { q: v.rig.body.quaternion.clone(), y: v.rig.body.position.y, t: 0, dur: 0.25 }; v.ragdoll = null; }
-    P.grabbing = v; v.grabbedBy = P; v.action = null; v.knockT = 0; v.state = 'air'; v.endSuper?.();
+    P.grabbing = v; v.grabbedBy = P; v.heldFireX3 = !!v.momentumFireX3; v.freeFallT = 0; v.action = null; v.knockT = 0; v.state = 'air'; v.endSuper?.();
     P.impactBoom?.(dir); this.shakeNear(P.pos, 0.6);
     this.stats.hits.push({ t: this.t, kind: 'ram', amount: 0, speed: sp, target: v.key, attacker: P.key });
     this.damage(v, 6 + 0.08 * sp, P, 'ram', { speed: sp });
@@ -1143,7 +1169,7 @@ export class Combat {
     if (b.invulnT > 0 || b.slammedBy) return;
     const thrugCounter = (this.isEnemyThrug(b) || this.isTigerFoe(b)) && Math.random() < C_GRAB_COUNTER.chance;
     const rel = t1.copy(a.vel).sub(b.vel).length();
-    a.grabbing = b; b.grabbedBy = a; this.clearWarn(b); b.action = null; b.knockT = 0; b.state = 'air';
+    a.grabbing = b; b.grabbedBy = a; b.heldFireX3 = !!b.momentumFireX3; b.freeFallT = 0; this.clearWarn(b); b.action = null; b.knockT = 0; b.state = 'air';
     const act = a.action; act.warn = false; act.grabT = 0; act.carryDir = a.aim.clone(); if (act.carryDir.y < -0.3) act.carryDir.y = -0.3; act.carryDir.normalize();
     act.carrySpeed = Math.max(a.mv.tackleSpeed * 1.25, a.vel.length() * 1.15);
     // Ben t200u: the grab itself does no damage when the player or the ally grabs, so SWAT (1 HP) and low-HP enemies can be grabbed;
@@ -1383,12 +1409,13 @@ export class Combat {
   startFaceSlam(a, b, act) {
     const F = V(Math.sin(a.yaw), 0, Math.cos(a.yaw)), g = this.city.heightAt(a.pos.x + F.x, a.pos.z + F.z, 0.5);
     b.faceSlamPitch0 = b.rig?.body?.rotation.x ?? 0;
+    const fireX3 = !!(b.momentumFireX3 || b.heldFireX3 || a.momentumFireX3);
     this.clearStompReentry(a); this.clearStompReentry(b);
     act.mode = 'slam'; act.slam = { t: 0, F, carry: a.vel.length(), v: SLAM.base, top: Math.max(a.pos.y, g + SLAM.lift) + 1.2, y0: a.pos.y, h0: 0, p: a.pos.clone() };
-    const S = act.slam; S.attacker = a; S.victim = b; S.action = act; S.fxT = 0; S.heat = 0;
+    const S = act.slam; S.attacker = a; S.victim = b; S.action = act; S.fxT = 0; S.heat = 0; S.fireX3 = fireX3;
     for (let i = 0; i < 2; i++) {
       const h = i === 0 ? a : b;
-      h.stompFX = S; h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
+      h.stompFX = S; h.freeFallT = 0; h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; h.momentumFireX3 = false; this.fx.clearReentry?.(h);
     }
     this.hud?.say('FACE SLAM!'); whooshSound(a.def.style === 'fire');
     this.stats.hits.push({ t: this.t, kind: 'faceSlamStart', amount: 0, target: b.key, attacker: a.key });
@@ -1398,7 +1425,7 @@ export class Combat {
     for (let i = 0; i < 2; i++) {
       const c = i === 0 ? S.attacker : S.victim;
       if (c && c.stompFX === S) {
-        c.stompFX = null; c.reentry = 0; c.momentumMul = 1; c.momentumHits = 0;
+        c.stompFX = null; c.freeFallT = 0; c.heldFireX3 = false; c.reentry = 0; c.momentumMul = 1; c.momentumHits = 0; c.momentumFireX3 = false;
         this.fx.clearReentry?.(c);
       }
     }
@@ -1434,8 +1461,9 @@ export class Combat {
     const speed = S.v + 0.5 * S.carry, pt = V(head.x, fl, head.z);
     const heat = S.heat || 0;
     const surfaceN = surfaceNormalAt(this.city, pt);
+    const stompFire = this.momentumFireActive(a) || this.momentumFireActive(b);
     this.clearStompReentry(a);
-    if (heat > 0.01) this.fx.reentryImpact?.(pt, surfaceN, heat);
+    if (heat > 0.01) this.fx.reentryImpact?.(pt, surfaceN, stompFire ? 1 : heat, stompFire);
     this.releaseGrab(a); a.action = null; a.slamLean = 0; a.slamSpeed = 0;
     b.faceSlamPitch = undefined; b.pos.set(head.x, fl + 0.05, head.z); a.stompFollow = 0.28; // follow-through: hold the stomp pose a beat after impact
     const dmg = this.damage(b, Math.min(SLAM.dmgMax, SLAM.dmg0 + SLAM.dmgK * speed), a, 'faceSlam', { speed: Math.round(speed), cap: SLAM.dmgMax, height: +S.h0.toFixed(1) });
@@ -1851,8 +1879,8 @@ export class Combat {
   }
   recover(h) {
     const rd = h.ragdoll; if (!rd) return false;
-    const q0 = rd.q.clone(); h.ragdoll = null; h.knockT = 0;
-    h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
+    const q0 = rd.q.clone(); h.ragdoll = null; h.knockT = 0; h.freeFallT = 0;
+    h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; h.momentumFireX3 = false; this.fx.clearReentry?.(h);
     h.vel.multiplyScalar(0.12); h.vel.y = Math.max(h.vel.y, 7);
     const fl = this.city.heightAt(h.pos.x, h.pos.z, 0.5); if (h.pos.y < fl + 0.6) h.pos.y = fl + 0.6;
     h.state = 'fly'; h.flip = { t: 0, dur: 0.55, q0, recovery: true }; h.cd.recover = 1.4;
@@ -2250,9 +2278,11 @@ export class Combat {
             const re = Math.max(h.reentry || 0, reentryForSpeed(into));
             wallReentry = re > 0.1;
             this.damage(h, 0.3 * into * mm, null, 'wall', { speed: into, momentumMul: mm, reentry: re });
-            this.fx.impact(hp, n.clone(), clamp(into / 90, 0.3, 1.6), re > 0.1);
-            h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
-            if (re > 0.1) { this.fx.reentryImpact?.(hp, n.clone(), re); this.shakeNear(hp, 0.75 + 0.55 * re); }
+            const wallFire = this.momentumFireActive(h);
+            this.fx.impact(hp, n.clone(), clamp(into / 90, 0.3, 1.6), wallFire);
+            h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; h.momentumFireX3 = false; this.fx.clearReentry?.(h);
+            if (re > 0.1) { this.momentumImpact(hp, n.clone(), re, 0.1, wallFire); this.shakeNear(hp, 0.75 + 0.55 * re); }
+            else if (wallFire) this.momentumImpact(hp, n.clone(), re, 0.1, true);
           }
           if (into > 6 && this.t - (rd.lastCrashT ?? -9) > 0.3) { // dust / debris / crater all scale with the momentum into the wall
             rd.lastCrashT = this.t; const cp = this.fx.crash(hp, n.clone(), mom(into, h), 'wall', wallReentry ? 2 : 1); if (cp) this.shakeNear(hp, this.fx.crashShake(cp));
@@ -2283,10 +2313,12 @@ export class Combat {
           if (imp > 30) {
             const mm = Math.max(h.momentumMul || 1, momentumMulForSpeed(imp));
             const re = Math.max(h.reentry || 0, reentryForSpeed(imp));
+            const groundFire = this.momentumFireActive(h);
             this.damage(h, 0.15 * imp * mm, null, 'ground', { speed: imp, momentumMul: mm, reentry: re });
             this.fx.shockwaveSurface(h.pos, surfaceN, 0xd8d0c0, (re > 0.1 ? 2 : 1) * Math.min(40, imp * 0.3));
-            if (re > 0.1) { this.fx.reentryImpact?.(h.pos.clone(), surfaceN.clone(), re); this.shakeNear(h.pos, 0.8 + 0.6 * re); }
-            h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
+            if (re > 0.1) { this.momentumImpact(h.pos.clone(), surfaceN.clone(), re, 0.1, groundFire); this.shakeNear(h.pos, 0.8 + 0.6 * re); }
+              else if (groundFire) this.momentumImpact(h.pos.clone(), surfaceN.clone(), re, 0.1, true);
+            h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; h.momentumFireX3 = false; this.fx.clearReentry?.(h);
           }
         } else {
           if (firstGround) {
@@ -2296,12 +2328,17 @@ export class Combat {
               const re = Math.max(h.reentry || 0, reentryForSpeed(into));
               this.fx.crash(h.pos.clone(), surfaceN.clone(), mom(into, h), 'ground', re > 0.1 ? 2 : 1);
               this.fx.shockwaveSurface(h.pos, surfaceN, 0xd8d0c0, (re > 0.1 ? 2 : 1) * Math.min(40, into * 0.3));
-              if (re > 0.1) this.fx.reentryImpact?.(h.pos.clone(), surfaceN.clone(), re);
+              this.momentumImpact(h.pos.clone(), surfaceN.clone(), re, 0.1, this.momentumFireActive(h));
             }
           }
           h.vel.y = 0;
         }
       }
+    }
+    rd.onGround = onGround;
+    if (onGround) {
+      h.freeFallT = 0; h.momentumFireX3 = false;
+      this.fx.clearReentry?.(h);
     }
     if (onGround && Math.abs(h.vel.y) < 0.5) {
       const hs = Math.hypot(h.vel.x, h.vel.z);
@@ -3069,8 +3106,8 @@ export class Combat {
     if (p) h.pos.copy(p); h.vel.set(0, 0, 0); h.rig.body.rotation.set(0, 0, 0); h.state = h.pos.y > 0.5 ? 'air' : 'ground';
     if (h._prevPos) h._prevPos.copy(h.pos); else h._prevPos = h.pos.clone();
     if (this.hud && (h === this.player || h === this.hud.momentumTarget || h === this.hud.momentumOwner)) this.hud.clearMomentum?.();
-    h.ramHome = null;
-    h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; this.fx.clearReentry?.(h);
+    h.ramHome = null; h.freeFallT = 0;
+    h.reentry = 0; h.momentumMul = 1; h.momentumHits = 0; h.momentumFireX3 = false; this.fx.clearReentry?.(h);
   }
   inCombat(player, enemies) {
     if (!Array.isArray(enemies)) enemies = [enemies];
